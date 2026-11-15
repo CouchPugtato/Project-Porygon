@@ -4,10 +4,11 @@ const {performance} = require('node:perf_hooks');
 const {isDeepStrictEqual} = require('node:util');
 const {createHash} = require('node:crypto');
 const {PRNG} = require('../external/pokemon-showdown/dist/sim/prng');
-const {advancePosition} = require('./position_simulator');
 const {propagateWorld} = require('./planner_beliefs');
 const {fitJointTransition, jointSettings} = require('./planner_joint_constraints');
 const {completeMoveHistory} = require('./planner_move_completion');
+const {replayStep} = require('./planner_chance');
+const {repairConditionedHistory} = require('./planner_history');
 
 function historyHash(history, count = history.observations.length) {
     return createHash('sha256').update(JSON.stringify({observations: history.observations.slice(0, count),
@@ -54,13 +55,15 @@ class PersistentRecovery {
     constructor(options) {
         this.settings = jointSettings(options);
         this.bank = new TrajectoryBank(); this.tried = new Set();
+        this.searchAttempts = 0;
         this.seconds = 0; this.nodes = 0;
         this.rng = new PRNG(this.settings.seed.join(','));
     }
 
     remember(beliefs) { this.bank.remember(beliefs.paths, beliefs.worlds, beliefs.history); }
 
-    async recover(beliefs, view, acceptedOwn, gate) {
+    async recover(beliefs, view, acceptedOwn, gate, externallyAvailable = () => true) {
+        if (!externallyAvailable()) return null;
         const boundary = beliefs.history.observations.length - 1;
         if (boundary < 1 || boundary >= this.settings.max_boundaries) return null;
         if (!isDeepStrictEqual(beliefs.history.observations.at(-1), view) ||
@@ -74,19 +77,22 @@ class PersistentRecovery {
                 {observations: [beliefs.history.observations[0]]});
         }
         const remaining = this.settings.max_total_ms - this.seconds * 1000;
-        if (this.tried.has(boundary) || this.tried.size >= this.settings.max_attempts || remaining < 1 ||
+        if (this.tried.has(boundary) || remaining < 1 ||
                 boundary < 1 || boundary >= this.settings.max_boundaries || !this.bank.entries.length)
             return null;
         this.tried.add(boundary);
         const started = performance.now(), parent = beliefs.history.observations.at(-2);
         const report = {boundary: boundary + 1, transition_index: boundary, turn: view.turn, stage: 'chance', verified: false, nodes: 0,
             chance_nodes: 0, fit_nodes: 0, matched_boundaries: 0, reasons: {}, witnesses: [], bank_entries: this.bank.entries.length,
-            roll_diagnostics: [], investment_constraints: [], move_nodes: 0, move_completions: []};
-        const available = () => performance.now() - started < Math.min(remaining, this.settings.max_elapsed_ms);
+            roll_diagnostics: [], investment_constraints: [], move_nodes: 0, move_completions: [],
+            history_nodes: 0, history_backtracks: 0};
+        const available = () => externallyAvailable() && performance.now() - started < Math.min(remaining, this.settings.max_elapsed_ms);
         if (this.settings.move_completion) {
             const moveStarted = performance.now();
-            const budget = {available: () => available() && performance.now() - moveStarted < 250 && report.move_nodes < 64,
-                consume: () => ++report.move_nodes, wait: () => gate?.waitForCapacity?.() ?? gate?.waitForLaunch?.()};
+            const budget = {available: () => available() && performance.now() - moveStarted <
+                    (this.settings.condition_chance ? 1000 : 250) && report.move_nodes < (this.settings.condition_chance ? 512 : 64),
+                consume: () => ++report.move_nodes, condition_chance: this.settings.condition_chance,
+                wait: () => gate?.waitForCapacity?.() ?? gate?.waitForLaunch?.()};
             for (const entry of this.bank.entries) {
                 if (!budget.available()) break;
                 const completed = await completeMoveHistory(entry.path, beliefs.history, this.settings.seed, budget);
@@ -103,16 +109,36 @@ class PersistentRecovery {
             if (!chanceAvailable()) break;
             let accepted;
             const budget = {available: chanceAvailable, consume: () => ++report.chance_nodes,
-                diagnostics: report.reasons, filter_evidence: true, accept: step => { accepted = step; }};
+                diagnostics: report.reasons, filter_evidence: true, condition_chance: this.settings.condition_chance,
+                accept: step => { accepted = step; }};
             const position = propagateWorld(entry.position, parent, acceptedOwn, view, this.rng, budget, 128);
             if (!position || !accepted) continue;
-            const verified = advancePosition(entry.position, accepted.choices, {mode: 'sample', seed: accepted.seed});
+            const verified = replayStep(entry.position, accepted);
             if (!isDeepStrictEqual(verified.observations[view.side], view))
                 throw new Error('persistent chance witness failed independent replay');
             report.witnesses.push({opening: entry.path.opening, steps: [...entry.path.steps, accepted], position});
             if (report.witnesses.length >= this.settings.particles) break;
         }
-        if (!report.witnesses.length && available() && (beliefs.lastFailure || beliefs.firstFailure)) {
+        // cheap verified completions do not spend a whole history search attempt
+        // every stage still shares the same elapsed time and memory limits
+        const searchAllowed = !report.witnesses.length && available() && this.searchAttempts < this.settings.max_attempts;
+        if (searchAllowed) ++this.searchAttempts;
+        report.search_attempted = searchAllowed;
+        report.search_attempts = this.searchAttempts;
+        if (this.settings.condition_chance && searchAllowed) {
+            const historyStarted = performance.now();
+            const historyTime = Math.min(750, Math.max(1, (remaining - (historyStarted - started)) / 2));
+            const budget = {available: () => available() && performance.now() - historyStarted < historyTime &&
+                report.history_nodes < this.settings.max_nodes,
+                consume: () => ++report.history_nodes, wait: () => gate?.waitForCapacity?.() ?? gate?.waitForLaunch?.()};
+            for (const entry of this.bank.entries) {
+                if (!budget.available()) break;
+                const repaired = await repairConditionedHistory(entry.path, beliefs.history, this.settings.seed, budget);
+                report.history_backtracks += repaired.backtracks;
+                if (repaired.supported) { report.witnesses = repaired.witnesses; report.stage = 'conditioned_history'; break; }
+            }
+        }
+        if (!report.witnesses.length && available() && searchAllowed && (beliefs.lastFailure || beliefs.firstFailure)) {
             report.stage = 'history_fit';
             // allocate shorter attempts to alternate verified roots instead of unrelated random teams
             // preserve the total game budget and compare complete histories before accepting any result
@@ -125,19 +151,28 @@ class PersistentRecovery {
                     simulation_trace: {position: entry.path.opening, seed: this.settings.seed, expected: view,
                         choices: typeof acceptedOwn === 'string' ? {[view.side]: acceptedOwn} : {}}};
                 const fitted = await fitJointTransition(failure, gate, {...this.settings,
-                    max_elapsed_ms: Math.max(1, Math.floor(index === 0 && roots.length > 1 ? time * 0.75 : time / (roots.length - index)))});
+                    max_elapsed_ms: Math.max(1, Math.floor(index === 0 && roots.length > 1 ? time * 0.75 : time / (roots.length - index)))}, available);
                 report.fit_nodes += fitted.proposals || 0;
                 report.roll_diagnostics.push(...(fitted.roll_diagnostics || []));
                 if (fitted.investment_constraints) report.investment_constraints.push(fitted.investment_constraints);
                 report.matched_boundaries = Math.max(report.matched_boundaries, fitted.matched_boundaries || 0);
+                if (Number.isFinite(fitted.best_loss) && (!report.best_fit || fitted.best_loss < report.best_fit.loss))
+                    report.best_fit = {loss: fitted.best_loss, matched_boundaries: fitted.matched_boundaries || 0,
+                        mismatch: fitted.best_mismatch, focused_proposals: fitted.focused_proposals || 0,
+                        focused_speed_proposals: fitted.focused_speed_proposals || 0,
+                        focused_ability_proposals: fitted.focused_ability_proposals || 0,
+                        joint_anchor_proposals: fitted.joint_anchor_proposals || 0,
+                        joint_anchor_improvements: fitted.joint_anchor_improvements || 0,
+                        mechanical_proposals: fitted.mechanical_proposals || 0, coupled_proposals: fitted.coupled_proposals || 0};
                 const reason = fitted.best_mismatch?.kind || fitted.reason || fitted.assessment;
                 report.reasons[reason] = (report.reasons[reason] || 0) + 1;
                 if (fitted.validation_gate_passed) { report.witnesses = fitted.witnesses; break; }
             }
         }
         report.verified = report.witnesses.length > 0;
+        report.search_limit_reached = !report.verified && this.searchAttempts >= this.settings.max_attempts;
         if (report.verified) report.matched_boundaries = boundary;
-        report.nodes = report.chance_nodes + report.fit_nodes + report.move_nodes;
+        report.nodes = report.chance_nodes + report.fit_nodes + report.move_nodes + report.history_nodes;
         report.seconds = (performance.now() - started) / 1000;
         this.seconds += report.seconds; this.nodes += report.nodes;
         return report;

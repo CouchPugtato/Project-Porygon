@@ -3,6 +3,7 @@
 const {isDeepStrictEqual} = require('node:util');
 const {Dex} = require('../external/pokemon-showdown/dist/sim/dex');
 const {restorePosition, playerObservation, pendingSides} = require('./position_simulator');
+const {observeBeliefs} = require('./belief_state');
 
 function rollReplay(position, choices, seed, side, rolls) {
     const battle = restorePosition(position, {mode: 'sample', seed});
@@ -66,6 +67,33 @@ async function diagnoseRolls(position, choices, seed, expected, budget, loss) {
     return report;
 }
 
+function redirectAlternatives(sets, facts, before, actual, expected) {
+    let mismatch = -1;
+    for (let index = before.log.length; index < expected.log.length; ++index)
+        if (actual.log[index] !== expected.log[index]) { mismatch = index; break; }
+    if (mismatch < 0) return [];
+    const a = actual.log[mismatch]?.split('|'), b = expected.log[mismatch].split('|');
+    if (a?.[1] !== 'move' || b[1] !== 'move' || a[2] !== b[2] || a[3] !== b[3] || a[4] === b[4] ||
+            !/^p[12][ab]: /.test(a[4] || '') || !/^p[12][ab]: /.test(b[4] || '')) return [];
+    const active = new Set(Object.values(observeBeliefs(before).opponent.active)), proposals = [];
+    for (const entry of sets.filter(entry => active.has(entry.key))) {
+        const known = facts.opponent.pokemon.find(mon => mon.key === entry.key);
+        if (!known || known.ability) continue;
+        const abilities = Object.values(Dex.species.get(entry.set.species).abilities).map(name => Dex.abilities.get(name));
+        // native redirection hooks motivate alternatives without assuming an actual hidden ability
+        // changing the opening still requires every recorded boundary to replay exactly
+        if (!abilities.some(ability => ability.onAnyRedirectTarget)) continue;
+        for (const ability of abilities) {
+            if (ability.id === Dex.abilities.get(entry.set.ability).id) continue;
+            const proposal = structuredClone(sets);
+            proposal.find(mon => mon.key === entry.key).set.ability = ability.name;
+            proposals.push(proposal);
+            if (proposals.length >= 8) return proposals;
+        }
+    }
+    return proposals;
+}
+
 function mechanicalAlternatives(sets, facts, variables, speedFirst) {
     const proposals = [];
     const add = (entry, field, value) => {
@@ -99,4 +127,4 @@ function investmentRanges(candidates, variables) {
     });
 }
 
-module.exports = {rollReplay, diagnoseRolls, mechanicalAlternatives, investmentRanges};
+module.exports = {rollReplay, diagnoseRolls, redirectAlternatives, mechanicalAlternatives, investmentRanges};

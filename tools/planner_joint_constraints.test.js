@@ -4,10 +4,281 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createHybridFixture} = require('./fixtures/hybrid_cycle');
 const {capturePosition, advancePosition, playerObservation} = require('./position_simulator');
-const {damageVariables, withInvestment, transitionLoss, fitJointTransition} = require('./planner_joint_constraints');
+const {damageVariables, damageFocus, orderFocus, withInvestment, jointStatAnchors, jointDamageRelations, coupledInvestments, transitionLoss, fitJointTransition} = require('./planner_joint_constraints');
+const {validateHypotheticalSet} = require('./hypothesis_legality');
 const {HybridPlanner} = require('./hybrid_planner');
 
 const SEED = [351, 1, 2, 3];
+
+test('joint stat restarts preserve unrelated builds moves items and abilities within the native effort budget', () => {
+    const battle = createHybridFixture();
+    try {
+        const sets = battle.p2.pokemon.map(mon => ({key: mon.fullname, set: structuredClone(mon.set)}));
+        const original = structuredClone(sets), key = sets[0].key;
+        const anchors = jointStatAnchors(sets, [{key, stat: 'hp'}, {key, stat: 'spd'}]);
+        assert(anchors.length > 0 && anchors.length <= 2);
+        for (const anchor of anchors) {
+            assert.deepEqual(anchor.slice(1), original.slice(1));
+            assert.deepEqual(anchor[0].set.moves, original[0].set.moves);
+            assert.equal(anchor[0].set.item, original[0].set.item);
+            assert.equal(anchor[0].set.ability, original[0].set.ability);
+            assert(Object.values(anchor[0].set.evs).reduce((sum, value) => sum + value, 0) <= 508);
+            assert.equal(validateHypotheticalSet(anchor[0].set), null);
+        }
+        assert.deepEqual(sets, original); assert.deepEqual(jointStatAnchors(sets, []), []);
+    } finally { battle.destroy(); }
+});
+
+test('joint anchors do not exclude a nonanchor offensive build or replace exact native verification', async () => {
+    const fixture = wrong => createHybridFixture({changeTeams: teams => {
+        teams[1][0].nature = wrong ? 'Hardy' : 'Adamant';
+        teams[1][0].ivs = {hp: 31, atk: wrong ? 0 : 31, def: 31, spa: 31, spd: 31, spe: 31};
+        teams[1][0].evs = {hp: 1, atk: wrong ? 0 : 252};
+    }});
+    const actual = fixture(false), wrong = fixture(true);
+    try {
+        const before = playerObservation(actual, 'p1'), position = capturePosition(wrong, 'fixture');
+        const choices = {p1: 'move 4, move 1 2', p2: 'move 1 2, move 2'};
+        const expected = advancePosition(capturePosition(actual, 'fixture'), choices,
+            {mode: 'sample', seed: SEED}).observations.p1;
+        const report = await fitJointTransition({history: {observations: [before, expected], own_choices: [choices.p1]},
+            simulation_trace: {position, choices, expected, seed: SEED}}, null,
+        {mechanics: true, condition_chance: true, max_nodes: 2048, max_elapsed_ms: 10000, seeds: 1});
+        assert(report.validation_gate_passed); assert(report.independently_verified);
+        assert(report.joint_anchor_proposals > 0); assert(report.focused_proposals > 0);
+        const fitted = JSON.parse(report.witness.opening.state_json).sides[1].pokemon[0].set;
+        const sets = wrong.p2.pokemon.map(mon => ({key: mon.fullname, set: structuredClone(mon.set)}));
+        const parameters = set => ({nature: set.nature, item: set.item, ivs: set.ivs, evs: set.evs});
+        // observations can admit another legal build rather than the generating stats
+        for (const anchor of jointStatAnchors(sets, [{key: sets[0].key, stat: 'atk'}]))
+            assert.notDeepEqual(parameters(fitted), parameters(anchor[0].set));
+        assert.equal(position.state_json, capturePosition(wrong, 'fixture').state_json);
+    } finally { actual.destroy(); wrong.destroy(); }
+});
+
+test('newly revealed moves keep earlier known slots stable during whole history fitting', async () => {
+    const fixture = wrong => createHybridFixture({changeTeams: teams => {
+        teams[1][0].moves = ['tackle', 'protect', 'amnesia', wrong ? 'rest' : 'bellydrum'];
+    }});
+    const actual = fixture(false), wrong = fixture(true);
+    try {
+        const before = playerObservation(actual, 'p1'), position = capturePosition(wrong, 'fixture');
+        const firstChoices = {p1: 'move 4, move 2', p2: 'move 3, move 3'};
+        const first = advancePosition(capturePosition(actual, 'fixture'), firstChoices, {mode: 'sample', seed: SEED});
+        const choices = {p1: 'move 4, move 2', p2: 'move 4, move 3'};
+        const next = advancePosition(first.position, choices, {mode: 'sample', seed: SEED});
+        const report = await fitJointTransition({opening_position: position,
+            history: {observations: [before, first.observations.p1, next.observations.p1],
+                own_choices: [firstChoices.p1, choices.p1]}, replay_steps: [{seed: SEED, choices: firstChoices}],
+            simulation_trace: {position, choices, expected: next.observations.p1, seed: SEED}}, null,
+        {condition_chance: true, max_nodes: 16, max_elapsed_ms: 2000, seeds: 1});
+        assert(report.validation_gate_passed); assert.equal(report.witness.steps.length, 2);
+        assert.equal(report.witness.steps[0].choices.p2, firstChoices.p2);
+        assert.equal(JSON.parse(report.witness.opening.state_json).sides[1].pokemon[0].set.moves[2], 'amnesia');
+        assert.equal(position.state_json, capturePosition(wrong, 'fixture').state_json);
+    } finally { actual.destroy(); wrong.destroy(); }
+});
+
+test('healing loss grades numeric progress while preserving sources repeated events and exact acceptance', () => {
+    const heal = hp => `|-heal|p2a: Snorlax|${hp}/100|[from] drain|[of] p1a: Pikachu`;
+    const expected = {log: [heal(90)]}, near = {log: [heal(89)]}, far = {log: [heal(70)]};
+    assert.equal(transitionLoss(expected, expected, 0), 0);
+    assert(transitionLoss(near, expected, 0) > 0);
+    assert(transitionLoss(near, expected, 0) < transitionLoss(far, expected, 0));
+    const otherSource = {log: ['|-heal|p2a: Snorlax|90/100|[from] item: Leftovers']};
+    assert(transitionLoss(otherSource, expected, 0) > transitionLoss(far, expected, 0));
+    const repeated = {log: [heal(80), heal(90)]};
+    assert(transitionLoss({log: [heal(80)]}, repeated, 0) > transitionLoss(near, expected, 0));
+    assert(transitionLoss({...expected, request: {corrupted: true}}, expected, 0) > 0);
+});
+
+test('a capped drain mismatch focuses hidden victim health and verifies both native boundaries', async () => {
+    const fixture = wrong => createHybridFixture({changeTeams: teams => {
+        [teams[0][0], teams[0][2]] = [teams[0][2], teams[0][0]];
+        teams[0][0].moves = ['growth', 'gigadrain', 'protect', 'sleeppowder'];
+        teams[0][1].moves[0] = 'icebeam';
+        Object.assign(teams[1][0], {level: 50, moves: ['bellydrum', 'protect', 'amnesia', 'rest'],
+            ivs: {hp: wrong ? 23 : 31, atk: 31, def: 31, spa: 31, spd: 31, spe: 31}});
+    }});
+    const actual = fixture(false), wrong = fixture(true);
+    try {
+        const before = playerObservation(actual, 'p1'), opening = capturePosition(actual, 'fixture');
+        const position = capturePosition(wrong, 'fixture');
+        assert.deepEqual(playerObservation(wrong, 'p1'), before);
+        const firstChoices = {p1: 'move 1, move 1 -1', p2: 'move 1, move 2'};
+        const first = advancePosition(opening, firstChoices, {mode: 'sample', seed: SEED});
+        const wrongFirst = advancePosition(position, firstChoices, {mode: 'sample', seed: SEED});
+        assert.deepEqual(wrongFirst.observations.p1, first.observations.p1);
+        const choices = {p1: 'move 2 1, move 2', p2: 'move 3, move 3'};
+        const next = advancePosition(first.position, choices, {mode: 'sample', seed: SEED});
+        const incorrect = advancePosition(wrongFirst.position, choices, {mode: 'sample', seed: SEED});
+        const focused = damageFocus(first.observations.p1, incorrect.observations.p1, next.observations.p1);
+        assert(focused.some(variable => variable.key === 'p2: Snorlax' && variable.stat === 'hp'));
+        const history = {observations: [before, first.observations.p1, next.observations.p1],
+            own_choices: [firstChoices.p1, choices.p1]};
+        const report = await fitJointTransition({history, opening_position: position,
+            replay_steps: [{seed: SEED, choices: firstChoices}],
+            simulation_trace: {position, choices, expected: next.observations.p1, seed: SEED}}, null,
+        {mechanics: true, condition_chance: true, persistent: true, max_nodes: 2048, max_elapsed_ms: 10000, seeds: 1});
+        assert(report.validation_gate_passed); assert(report.focused_proposals + report.joint_anchor_improvements > 0);
+        assert.equal(report.witness.steps.length, 2); assert(report.independently_verified);
+        assert.equal(report.witness.steps[0].choices.p2, firstChoices.p2);
+        assert.equal(report.witness.steps[1].choices.p2, choices.p2);
+        assert.deepEqual(JSON.parse(report.witness.opening.state_json).sides[1].pokemon.map(mon => mon.set.moves),
+            JSON.parse(position.state_json).sides[1].pokemon.map(mon => mon.set.moves));
+        assert.equal(position.state_json, capturePosition(wrong, 'fixture').state_json);
+    } finally { actual.destroy(); wrong.destroy(); }
+});
+
+test('a redirected known command motivates legal hidden ability changes before unrelated stat grids', async () => {
+    const fixture = redirect => createHybridFixture({changeTeams: teams => {
+        [teams[1][0], teams[1][2]] = [teams[1][2], teams[1][0]];
+        teams[0][0].ability = redirect ? 'Lightning Rod' : 'Static';
+    }});
+    const actual = fixture(false), wrong = fixture(true);
+    try {
+        const before = playerObservation(actual, 'p2'), position = capturePosition(wrong, 'fixture');
+        assert.deepEqual(playerObservation(wrong, 'p2'), before);
+        const choices = {p1: 'move 4, move 2', p2: 'move 4 -2, move 3'};
+        const expected = advancePosition(capturePosition(actual, 'fixture'), choices,
+            {mode: 'sample', seed: SEED}).observations.p2;
+        const incorrect = advancePosition(position, choices, {mode: 'sample', seed: SEED}).observations.p2;
+        assert.notDeepEqual(incorrect, expected);
+        const report = await fitJointTransition({history: {observations: [before, expected], own_choices: [choices.p2]},
+            simulation_trace: {position, choices, expected, seed: SEED}}, null,
+        {mechanics: true, condition_chance: true, max_nodes: 512, max_elapsed_ms: 5000, seeds: 1});
+        assert(report.validation_gate_passed); assert(report.focused_ability_proposals > 0);
+        assert.equal(report.coupled_proposals, 0); assert.equal(report.mechanical_proposals, 0);
+        assert.equal(report.witness.steps[0].choices.p2, choices.p2);
+        assert.equal(position.state_json, capturePosition(wrong, 'fixture').state_json);
+    } finally { actual.destroy(); wrong.destroy(); }
+});
+
+test('order proposals focus the conflicting hidden actor without treating target changes as speed evidence', () => {
+    const before = {side: 'p1', log: ['|turn|1']};
+    const expected = {log: [...before.log, '|move|p1a: Pikachu|Thunderbolt|p2a: Snorlax']};
+    const actual = {log: [...before.log, '|cant|p2b: Bronzong|slp']};
+    assert.deepEqual(orderFocus(before, actual, expected), [{key: 'p2: Bronzong', stat: 'spe'}]);
+    actual.log[1] = '|move|p1a: Pikachu|Thunderbolt|p2b: Bronzong';
+    assert.deepEqual(orderFocus(before, actual, expected), []);
+    actual.log[1] = '|-damage|p2a: Snorlax|90/100';
+    assert.deepEqual(orderFocus(before, actual, expected), []);
+    assert.deepEqual(orderFocus(before, expected, expected), []);
+});
+
+test('focused speed fitting repairs native action order before spending the budget on unrelated bulk', async () => {
+    const fixture = slow => createHybridFixture({changeTeams: teams => {
+        Object.assign(teams[1][0], {species: 'Venusaur', ability: 'Overgrow', teraType: 'Grass',
+            ivs: {hp: 31, atk: 31, def: 31, spa: 31, spd: 31, spe: slow ? 0 : 31}});
+    }});
+    const actual = fixture(false), wrong = fixture(true);
+    try {
+        const before = playerObservation(actual, 'p1'), position = capturePosition(wrong, 'fixture');
+        assert.deepEqual(playerObservation(wrong, 'p1'), before);
+        const choices = {p1: 'move 4, move 1 1', p2: 'move 1 2, move 2'};
+        const expected = advancePosition(capturePosition(actual, 'fixture'), choices,
+            {mode: 'sample', seed: SEED}).observations.p1;
+        const incorrect = advancePosition(position, choices, {mode: 'sample', seed: SEED}).observations.p1;
+        assert(orderFocus(before, incorrect, expected).length > 0);
+        const report = await fitJointTransition({history: {observations: [before, expected], own_choices: [choices.p1]},
+            simulation_trace: {position, choices, expected, seed: SEED}}, null,
+        {mechanics: true, condition_chance: true, max_nodes: 512, max_elapsed_ms: 5000, seeds: 1});
+        assert(report.validation_gate_passed); assert(report.focused_speed_proposals > 0);
+        assert.equal(report.coupled_proposals, 0); assert.equal(report.mechanical_proposals, 0);
+        assert(report.proposals <= 512); assert.equal(position.state_json, capturePosition(wrong, 'fixture').state_json);
+    } finally { actual.destroy(); wrong.destroy(); }
+});
+
+test('focused fitting reassesses action order after repairing an earlier hidden damage conflict', async () => {
+    const fixture = wrong => createHybridFixture({changeTeams: teams => {
+        Object.assign(teams[1][0], {species: 'Pikachu', ability: 'Static', teraType: 'Electric',
+            moves: ['quickattack', 'protect', 'thunderbolt', 'thunderwave'],
+            ivs: {hp: 31, atk: wrong ? 0 : 31, def: 31, spa: 31, spd: 31, spe: 31}});
+        Object.assign(teams[1][1], {species: 'Venusaur', ability: 'Overgrow', teraType: 'Grass', gender: 'M',
+            moves: ['tackle', 'protect', 'gigadrain', 'sleeppowder'],
+            ivs: {hp: 31, atk: 31, def: 31, spa: 31, spd: 31, spe: wrong ? 0 : 31}});
+    }});
+    const actual = fixture(false), wrong = fixture(true);
+    try {
+        const before = playerObservation(actual, 'p1'), position = capturePosition(wrong, 'fixture');
+        assert.deepEqual(playerObservation(wrong, 'p1'), before);
+        const choices = {p1: 'move 4, move 1 2', p2: 'move 1 2, move 1 2'};
+        const expected = advancePosition(capturePosition(actual, 'fixture'), choices,
+            {mode: 'sample', seed: SEED}).observations.p1;
+        const incorrect = advancePosition(position, choices, {mode: 'sample', seed: SEED}).observations.p1;
+        assert(damageFocus(before, incorrect, expected).length > 0);
+        const report = await fitJointTransition({history: {observations: [before, expected], own_choices: [choices.p1]},
+            simulation_trace: {position, choices, expected, seed: SEED}}, null,
+        {mechanics: true, condition_chance: true, max_nodes: 2048, max_elapsed_ms: 10000, seeds: 1});
+        assert(report.validation_gate_passed); assert(report.focused_proposals + report.joint_anchor_improvements > 0);
+        assert(report.focused_speed_proposals > 0); assert.equal(report.coupled_proposals, 0);
+        assert(report.focused_proposals + report.focused_speed_proposals <= 32);
+        assert.equal(position.state_json, capturePosition(wrong, 'fixture').state_json);
+    } finally { actual.destroy(); wrong.destroy(); }
+});
+
+test('focused damage proposals distinguish hidden offense and bulk without inferring from unrelated events', () => {
+    const before = {side: 'p1', log: ['|turn|1']};
+    const expected = {log: [...before.log, '|move|p2a: Snorlax|Tackle|p1a: Pikachu',
+        '|-damage|p1a: Pikachu|90/211']};
+    const actual = structuredClone(expected); actual.log[2] = '|-damage|p1a: Pikachu|91/211';
+    assert.deepEqual(damageFocus(before, actual, expected), [{key: 'p2: Snorlax', stat: 'atk'}]);
+    const outgoing = {log: [...before.log, '|move|p1a: Pikachu|Thunderbolt|p2a: Snorlax',
+        '|-damage|p2a: Snorlax|90/100']};
+    const wrongBulk = structuredClone(outgoing); wrongBulk.log[2] = '|-damage|p2a: Snorlax|91/100';
+    assert.deepEqual(damageFocus(before, wrongBulk, outgoing),
+        [{key: 'p2: Snorlax', stat: 'hp'}, {key: 'p2: Snorlax', stat: 'spd'}]);
+    actual.log[2] = '|-crit|p1a: Pikachu';
+    assert.deepEqual(damageFocus(before, actual, expected), []);
+    assert.deepEqual(damageFocus(before, expected, expected), []);
+    const reordered = structuredClone(expected); reordered.log[1] = '|move|p1a: Pikachu|Thunderbolt|p2a: Snorlax';
+    assert.deepEqual(damageFocus(before, reordered, expected), []);
+});
+
+test('joint fitting conditions compound secondary effects before changing an already compatible build', async () => {
+    const battle = createHybridFixture({seed: [52576, 7824, 48209, 44704]});
+    try {
+        const opening = capturePosition(battle, 'fixture'), before = playerObservation(battle, 'p1');
+        const choices = {p1: 'move 1 -2 terastallize, move 1 1', p2: 'move 4, move 1 1 terastallize'};
+        const expected = advancePosition(opening, choices,
+            {mode: 'sample', seed: [11618, 39048, 13199, 45528]}).observations.p1;
+        const result = await fitJointTransition({history: {observations: [before, expected], own_choices: [choices.p1]},
+            simulation_trace: {position: opening, choices, expected, seed: [58866, 54388, 27113, 17548]}},
+        null, {condition_chance: true, max_nodes: 512, max_elapsed_ms: 2000, seeds: 1});
+        assert(result.validation_gate_passed); assert.equal(result.seed_attempts, 1);
+        assert.equal(result.witnesses[0].native_seed_witness, false);
+        assert(result.proposals <= 512);
+    } finally { battle.destroy(); }
+});
+
+test('opponent friendly fire couples unknown offense and bulk without changing observed friendly stats', () => {
+    const before = {side: 'p1', log: []};
+    const after = {side: 'p1', log: ['|move|p2a: Snorlax|Tackle|p2b: Bronzong',
+        '|-damage|p2b: Bronzong|80/100', '|move|p2a: Snorlax|Tackle|p1a: Pikachu',
+        '|-damage|p1a: Pikachu|100/211']};
+    const relations = jointDamageRelations([before, after]);
+    assert.deepEqual(relations, [{attacker: 'p2: Snorlax', defender: 'p2: Bronzong', offense: 'atk', defense: 'def'}]);
+    const battle = createHybridFixture();
+    try {
+        const sets = [...battle.p2.pokemon, battle.p1.active[0]].map(mon => ({key: mon.fullname, set: structuredClone(mon.set)}));
+        const stats = ['hp', 'atk', 'def', 'spa', 'spd', 'spe'];
+        for (const entry of sets) {
+            entry.set.ivs = Object.fromEntries(stats.map(stat => [stat, 31]));
+            entry.set.evs = Object.fromEntries(stats.map(stat => [stat, 0]));
+            entry.set.evs.hp = 1;
+        }
+        sets[0].set.evs.atk = 128; sets[1].set.evs.def = 128; sets[1].set.evs.hp = 128;
+        const original = structuredClone(sets), proposals = coupledInvestments(sets, relations);
+        assert(proposals.length > 0 && proposals.length <= 128);
+        assert(proposals.some(proposal => proposal[0].set.evs.atk !== original[0].set.evs.atk &&
+            proposal[1].set.evs.def !== original[1].set.evs.def));
+        for (const proposal of proposals) {
+            assert.deepEqual(proposal.at(-1), original.at(-1));
+            for (const entry of proposal) assert.equal(validateHypotheticalSet(entry.set), null);
+        }
+        assert.deepEqual(sets, original);
+    } finally { battle.destroy(); }
+});
 
 function control(battle) {
     const before = playerObservation(battle, 'p1'), position = capturePosition(battle, 'fixture');
@@ -95,6 +366,7 @@ test('joint fitting corrects a wrong hidden defensive hypothesis rather than mer
 test('joint reconstruction retains explicit proposal and time limits', async () => {
     await assert.rejects(fitJointTransition({}, null, {max_nodes: 8193}), /bounded/);
     await assert.rejects(fitJointTransition({}, null, {max_elapsed_ms: 60001}), /bounded/);
+    await assert.rejects(fitJointTransition({}, null, {max_boundaries: 129}), /bounded/);
 });
 
 test('joint fitting refuses observations or accepted choices detached from the captured history', async () => {

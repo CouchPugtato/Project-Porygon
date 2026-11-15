@@ -24,6 +24,8 @@ class HybridPlanner {
             belief_rejections: {}, search_failures: {}, reconstruction_attempts: 0, reconstructed_particles: 0,
             reconstruction_nodes: 0, reconstruction_seconds: 0, searches_from_joint_reconstruction: 0,
             search_completed: 0, interventions: 0, guard_rejections: {}, latest_verified_turn: 0,
+            belief_chance_model: this.beliefs.settings.condition_chance || this.reconstruction?.condition_chance ?
+                'independent_legal_events' : 'native_seed_samples', conditioned_boundaries: 0,
             reconstruction_results: [], unsupported_evidence: {}, belief_losses: [], belief_loss_count: 0};
         this.memo = null;
     }
@@ -98,6 +100,8 @@ class HybridPlanner {
             }
         }
         this.persistence?.remember(this.beliefs);
+        if (belief.supported && [...this.beliefs.paths.values()].some(path => path.steps.at(-1)?.chance_model))
+            ++this.stats.conditioned_boundaries;
         for (const [kind, count] of Object.entries(belief.rejections || {}))
             this.stats.belief_rejections[kind] = (this.stats.belief_rejections[kind] || 0) + count;
         if (view.ended || view.request?.wait) {

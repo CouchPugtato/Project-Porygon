@@ -9,6 +9,78 @@ const {compareCoverage} = require('./belief_coverage_audit');
 
 const SEED = [375, 1, 2, 3];
 
+test('a successful last allowed history search is not reported as a failed exhausted recovery', async () => {
+    const fixture = redirect => createHybridFixture({changeTeams: teams => {
+        [teams[1][0], teams[1][2]] = [teams[1][2], teams[1][0]];
+        teams[0][0].ability = redirect ? 'Lightning Rod' : 'Static';
+    }});
+    const actual = fixture(false), wrong = fixture(true);
+    try {
+        const opening = capturePosition(wrong, 'fixture'), before = playerObservation(actual, 'p2');
+        const choices = {p1: 'move 4, move 2', p2: 'move 4 -2, move 3'};
+        const next = advancePosition(capturePosition(actual, 'fixture'), choices, {mode: 'sample', seed: SEED});
+        const recovery = new PersistentRecovery({seed: SEED, max_attempts: 1, condition_chance: true,
+            mechanics: true, max_nodes: 2048, max_elapsed_ms: 5000, max_total_ms: 10000});
+        const beliefs = {paths: new Map([[opening.state_json, {opening, steps: []}]]), worlds: [opening],
+            history: {observations: [before], own_choices: []}};
+        recovery.remember(beliefs);
+        beliefs.history.observations.push(next.observations.p2); beliefs.history.own_choices.push(choices.p2);
+        beliefs.lastFailure = {simulation_trace: {position: opening}};
+        const report = await recovery.recover(beliefs, next.observations.p2, choices.p2);
+        assert(report.verified); assert.equal(report.stage, 'history_fit');
+        assert.equal(report.search_attempted, true); assert.equal(report.search_attempts, 1);
+        assert.equal(report.search_limit_reached, false);
+    } finally { actual.destroy(); wrong.destroy(); }
+});
+
+test('cheap verified continuations remain available without spending history search attempts', async () => {
+    const battle = createHybridFixture();
+    try {
+        const opening = capturePosition(battle, 'fixture'), before = playerObservation(battle, 'p1');
+        const recovery = new PersistentRecovery({seed: SEED, max_attempts: 1, condition_chance: true,
+            max_elapsed_ms: 1000, max_total_ms: 5000});
+        const beliefs = {paths: new Map([[opening.state_json, {opening, steps: []}]]), worlds: [opening],
+            history: {observations: [before], own_choices: []}};
+        let position = opening;
+        for (let turn = 0; turn < 4; ++turn) {
+            recovery.remember(beliefs);
+            const choices = {p1: 'move 3 -2, move 2', p2: 'move 3, move 3'};
+            const next = advancePosition(position, choices, {mode: 'sample', seed: SEED});
+            beliefs.history.observations.push(next.observations.p1); beliefs.history.own_choices.push(choices.p1);
+            const report = await recovery.recover(beliefs, next.observations.p1, choices.p1);
+            assert(report.verified); assert.equal(report.stage, 'chance'); assert.equal(report.search_attempted, false);
+            assert.equal(report.search_attempts, 0); assert.equal(report.fit_nodes, 0);
+            beliefs.worlds = report.witnesses.map(witness => witness.position);
+            beliefs.paths = new Map(report.witnesses.map(witness => [witness.position.state_json,
+                {opening: witness.opening, steps: witness.steps}]));
+            position = next.position;
+        }
+        assert.equal(recovery.tried.size, 4); assert.equal(recovery.searchAttempts, 0);
+        assert(recovery.seconds * 1000 < recovery.settings.max_total_ms);
+    } finally { battle.destroy(); }
+});
+
+test('an exhausted history search allowance never starts another expensive fit or bypasses the total time cap', async () => {
+    const battle = createHybridFixture();
+    try {
+        const {before, opening, choices, next} = controls(battle);
+        const recovery = new PersistentRecovery({seed: SEED, max_attempts: 1, condition_chance: true,
+            max_elapsed_ms: 500, max_total_ms: 2000});
+        const beliefs = {paths: new Map([[opening.state_json, {opening, steps: []}]]), worlds: [opening],
+            history: {observations: [before], own_choices: []}};
+        recovery.remember(beliefs); recovery.searchAttempts = 1;
+        const forged = structuredClone(next.observations.p1); forged.request.side.pokemon[0].condition = '999/999';
+        beliefs.history.observations.push(forged); beliefs.history.own_choices.push(choices.p1);
+        const report = await recovery.recover(beliefs, forged, choices.p1);
+        assert.equal(report.verified, false); assert.equal(report.search_attempted, false);
+        assert.equal(report.search_limit_reached, true); assert.equal(report.history_nodes, 0); assert.equal(report.fit_nodes, 0);
+        assert.equal(recovery.searchAttempts, 1);
+        recovery.seconds = recovery.settings.max_total_ms / 1000;
+        beliefs.history.observations.push(forged); beliefs.history.own_choices.push(null);
+        assert.equal(await recovery.recover(beliefs, forged, null), null);
+    } finally { battle.destroy(); }
+});
+
 function controls(battle) {
     const before = playerObservation(battle, 'p1'), opening = capturePosition(battle, 'fixture');
     const choices = {p1: 'move 4, move 2', p2: 'move 3, move 3'};
@@ -51,6 +123,13 @@ test('chance recovery advances a verified parent without changing its build or r
         assert.equal(opening.state_json, original); assert.equal(report.witnesses[0].steps.length, 1);
         assert.equal(await recovery.recover(beliefs, next.observations.p1, choices.p1), null);
     } finally { battle.destroy(); }
+});
+
+test('an external experiment deadline stops recovery before spending nodes or consuming an attempt', async () => {
+    const recovery = new PersistentRecovery({seed: SEED, max_boundaries: 128});
+    assert.equal(await recovery.recover({}, null, null, null, () => false), null);
+    assert.equal(recovery.nodes, 0); assert.equal(recovery.seconds, 0); assert.equal(recovery.tried.size, 0);
+    assert.throws(() => new PersistentRecovery({seed: SEED, max_boundaries: 129}), /bounded/);
 });
 
 test('a forged latest request never becomes a recovered world and total recovery remains bounded', async () => {

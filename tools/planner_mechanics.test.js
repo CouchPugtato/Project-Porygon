@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createHybridFixture} = require('./fixtures/hybrid_cycle');
 const {capturePosition, advancePosition} = require('./position_simulator');
-const {rollReplay, diagnoseRolls, mechanicalAlternatives, investmentRanges} = require('./planner_mechanics');
+const {rollReplay, diagnoseRolls, redirectAlternatives, mechanicalAlternatives, investmentRanges} = require('./planner_mechanics');
 const {fitJointTransition} = require('./planner_joint_constraints');
 const {observeBeliefs} = require('./belief_state');
 const {playerObservation} = require('./position_simulator');
@@ -13,6 +13,27 @@ const SEED = [378, 1, 2, 3];
 const choices = {p1: 'move 1 1, move 2', p2: 'move 3, move 3'};
 const budget = () => ({available: () => true, consume() {}});
 const loss = (actual, expected) => Number(JSON.stringify(actual) !== JSON.stringify(expected));
+
+test('redirect proposals preserve revealed abilities and ignore missing targets or unrelated events', () => {
+    const battle = createHybridFixture();
+    try {
+        const before = playerObservation(battle, 'p2'), facts = observeBeliefs(before);
+        const sets = battle.p1.pokemon.map(mon => ({key: mon.fullname, set: structuredClone(mon.set)}));
+        const original = structuredClone(sets);
+        const expected = {...before, log: [...before.log, '|move|p2a: Snorlax|Thunder Wave|p2b: Bronzong']};
+        const actual = {...before, log: [...before.log, '|move|p2a: Snorlax|Thunder Wave|p1a: Pikachu']};
+        const proposals = redirectAlternatives(sets, facts, before, actual, expected);
+        assert(proposals.length > 0 && proposals.length <= 8);
+        assert(proposals.some(proposal => proposal[0].set.ability === 'Lightning Rod'));
+        assert.deepEqual(sets, original);
+        const revealed = structuredClone(facts);
+        revealed.opponent.pokemon.find(mon => mon.key === 'p1: Pikachu').ability = 'static';
+        assert.deepEqual(redirectAlternatives(sets, revealed, before, actual, expected), []);
+        assert.deepEqual(redirectAlternatives(sets, facts, before, expected, expected), []);
+        const stopped = {...before, log: [...before.log, '|move|p2a: Snorlax|Thunder Wave||[still]']};
+        assert.deepEqual(redirectAlternatives(sets, facts, before, actual, stopped), []);
+    } finally { battle.destroy(); }
+});
 
 test('native damage roll enumeration includes a known legal hit without mutating its parent', async () => {
     const battle = createHybridFixture();
