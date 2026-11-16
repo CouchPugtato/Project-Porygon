@@ -13,6 +13,7 @@ const {UnsupportedPlannerRequest} = require('./planner_actions');
 const {diagnoseRolls, redirectAlternatives, mechanicalAlternatives, investmentRanges} = require('./planner_mechanics');
 const {conditionTransition, replayStep} = require('./planner_chance');
 const {moveCompletions} = require('./planner_move_completion');
+const {repairConditionedHistory} = require('./planner_history');
 
 function projectionDifferences(actual, expected, path = '', output = []) {
     if (output.length >= 16 || isDeepStrictEqual(actual, expected)) return output;
@@ -221,15 +222,28 @@ function transitionLoss(actual, expected, start) {
     return Math.max(0.001, loss);
 }
 
+function needsHistorySearch(diagnostic, lastBoundary) {
+    if (!diagnostic) return false;
+    if (diagnostic.boundary < lastBoundary || diagnostic.prior.phase === 'switch') return true;
+    let index = diagnostic.start;
+    while (index < diagnostic.expected.log.length && diagnostic.actual.log[index] === diagnostic.expected.log[index]) ++index;
+    const events = [diagnostic.expected.log[index], diagnostic.actual.log[index]].map(line => line?.split('|'));
+    // earlier hidden durations and capped healing can distinguish otherwise identical prefixes
+    // ordinary current damage conflicts stay with the cheaper build and roll search
+    return events.some(parts => ['cant', '-curestatus'].includes(parts?.[1]) ||
+        parts?.[1] === '-heal' && parts.includes('[from] drain'));
+}
+
 function jointSettings(options = {}) {
     const settings = {max_nodes: 2048, max_elapsed_ms: 5000, seeds: 16, particles: 1,
         max_boundaries: 8, max_attempts: 3, max_total_ms: 10000, persistent: false, mechanics: false,
-        move_completion: false, condition_chance: false, seed: [351, 1, 2, 3], ...options};
+        move_completion: false, condition_chance: false, build_history: false, seed: [351, 1, 2, 3], ...options};
     if (Object.keys(settings).some(key => !['max_nodes', 'max_elapsed_ms', 'seeds', 'particles', 'seed',
-        'max_boundaries', 'max_attempts', 'max_total_ms', 'persistent', 'mechanics', 'move_completion', 'condition_chance'].includes(key)) ||
+        'max_boundaries', 'max_attempts', 'max_total_ms', 'persistent', 'mechanics', 'move_completion', 'condition_chance', 'build_history'].includes(key)) ||
             typeof settings.persistent !== 'boolean' || typeof settings.mechanics !== 'boolean' ||
             typeof settings.move_completion !== 'boolean' || settings.move_completion && !settings.persistent ||
             typeof settings.condition_chance !== 'boolean' ||
+            typeof settings.build_history !== 'boolean' || settings.build_history && !settings.condition_chance ||
             !Number.isInteger(settings.max_nodes) || settings.max_nodes < 1 || settings.max_nodes > 8192 ||
             !Number.isInteger(settings.max_elapsed_ms) || settings.max_elapsed_ms < 1 || settings.max_elapsed_ms > 60000 ||
             !Number.isInteger(settings.seeds) || settings.seeds < 1 || settings.seeds > 64 ||
@@ -308,6 +322,12 @@ async function fitJointTransition(failure, gate, options = {}, externallyAvailab
     report.focused_ability_proposals = 0;
     report.joint_anchor_proposals = 0;
     report.joint_anchor_improvements = 0;
+    report.build_history_searches = 0;
+    report.build_history_nodes = 0;
+    report.build_history_improvements = 0;
+    report.build_history_matches = 0;
+    const historyNodeLimit = Math.min(512, Math.floor(settings.max_nodes / 4));
+    const originalKey = JSON.stringify(original);
     const available = () => externallyAvailable() && report.proposals < settings.max_nodes && performance.now() - started < settings.max_elapsed_ms;
     async function evaluate(sets, seed, conditioningBudget = null) {
         if (!available()) return null;
@@ -383,7 +403,7 @@ async function fitJointTransition(failure, gate, options = {}, externallyAvailab
             if (loss !== 0) {
                 loss += (observations.length - 1 - i) * 10000;
                 mismatch = {actual: next.observations[before.side], expected, boundary: i};
-                diagnostic = {position, choices, seed: sampledSeed, expected, actual: next.observations[before.side],
+                diagnostic = {position, choices, seed: sampledSeed, expected, actual: next.observations[before.side], boundary: i,
                     prior, start: prior.log.length}; break;
             }
             position = next.position;
@@ -395,6 +415,35 @@ async function fitJointTransition(failure, gate, options = {}, externallyAvailab
                     prefixes.set(prefixKey, {position, steps: [...steps]}); prefixBytes += bytes;
                 }
             }
+        }
+        if (loss && settings.build_history && observations.length > 2 && key !== originalKey &&
+                needsHistorySearch(diagnostic, observations.length - 1) &&
+                report.build_history_searches < 4 && report.build_history_nodes < historyNodeLimit && available()) {
+            ++report.build_history_searches;
+            const priorLoss = loss;
+            let localNodes = 0;
+            const localLimit = Math.min(256, Math.max(64, observations.length * 8));
+            const repaired = await repairConditionedHistory({opening: opening.position, steps: [...steps]}, failure.history, seed,
+                {available: () => available() && localNodes < localLimit && report.build_history_nodes < historyNodeLimit,
+                    consume: () => { ++localNodes; ++report.build_history_nodes; ++report.proposals; ++report.native_replays; },
+                    wait: () => gate?.waitForCapacity?.() ?? gate?.waitForLaunch?.(),
+                    onMismatch: failed => {
+                        const prior = observations[failed.boundary - 1];
+                        const trialLoss = transitionLoss(failed.actual, failed.expected, prior.log.length) +
+                            (observations.length - 1 - failed.boundary) * 10000;
+                        if (trialLoss >= loss) return;
+                        loss = trialLoss;
+                        mismatch = {actual: failed.actual, expected: failed.expected, boundary: failed.boundary};
+                        diagnostic = {...failed, prior, start: prior.log.length};
+                        // only the matching prefix retained for another native replay
+                        steps.splice(0, steps.length, ...failed.steps);
+                    }});
+            if (repaired.supported) {
+                steps.splice(0, steps.length, ...repaired.witnesses[0].steps);
+                loss = 0; mismatch = null; diagnostic = null;
+                ++report.build_history_matches;
+            }
+            if (loss < priorLoss) ++report.build_history_improvements;
         }
         const candidate = {sets, seed, position: opening.position, loss, steps, diagnostic};
         if (settings.mechanics && !beam.some(entry => isDeepStrictEqual(entry.sets, sets))) {
@@ -600,4 +649,4 @@ async function fitJointTransition(failure, gate, options = {}, externallyAvailab
     return report;
 }
 
-module.exports = {damageVariables, damageFocus, orderFocus, withInvestment, jointStatAnchors, jointDamageRelations, coupledInvestments, transitionLoss, fitJointTransition, jointSettings};
+module.exports = {damageVariables, damageFocus, orderFocus, withInvestment, jointStatAnchors, jointDamageRelations, coupledInvestments, transitionLoss, needsHistorySearch, fitJointTransition, jointSettings};

@@ -65,6 +65,7 @@ async function auditGame(index, settings, gate) {
         if (!controlOnly) models.observation_only.update(initial);
         const recovery = settings.observation_recovery && !controlOnly ? new PersistentRecovery({
             seed: [settings.seed & 65535, index + 1, 93, 94], persistent: true, mechanics: true, move_completion: true, condition_chance: true,
+            build_history: settings.build_history === true,
             max_boundaries: 128, max_nodes: 8192, max_elapsed_ms: 5000, max_total_ms: 30000,
             max_attempts: 8, seeds: 4, particles: 1}) : null;
         recovery?.remember(models.observation_only);
@@ -180,7 +181,7 @@ async function main(argv) {
     const args = {};
     for (let index = 0; index < argv.length; index += 2) {
         if (!['--run-name', '--games', '--seed', '--max-boundaries', '--repair-ms', '--repair-nodes', '--mode',
-            '--max-game-seconds', '--observation-recovery', '--control-repair-ms', '--control-repair-nodes', '--particles', '--update-ms'].includes(argv[index]) || !argv[index + 1])
+            '--max-game-seconds', '--observation-recovery', '--control-repair-ms', '--control-repair-nodes', '--particles', '--update-ms', '--build-history'].includes(argv[index]) || !argv[index + 1])
             throw new Error('expected bounded lifetime audit options');
         args[argv[index]] = argv[index + 1];
     }
@@ -192,7 +193,7 @@ async function main(argv) {
         control_repair_nodes: Number(args['--control-repair-nodes'] || args['--repair-nodes'] || 2048),
         particles: Number(args['--particles'] || 1),
         update_ms: Number(args['--update-ms'] || 250),
-        observation_recovery: args['--observation-recovery'] === '1'};
+        observation_recovery: args['--observation-recovery'] === '1', build_history: args['--build-history'] === '1'};
     if (!Number.isInteger(settings.games) || settings.games < 1 || settings.games > 200 ||
             !Number.isInteger(settings.seed) || settings.seed < 1 || settings.seed > 2147480000 ||
             !Number.isInteger(settings.max_boundaries) || settings.max_boundaries < 1 || settings.max_boundaries > 128 ||
@@ -204,6 +205,7 @@ async function main(argv) {
             !Number.isInteger(settings.update_ms) || settings.update_ms < 1 || settings.update_ms > 10000 ||
             !Number.isInteger(settings.max_game_seconds) || settings.max_game_seconds < 1 || settings.max_game_seconds > 600 ||
             !['both', 'known-build'].includes(settings.mode) ||
+            args['--build-history'] !== undefined && !['0', '1'].includes(args['--build-history']) ||
             args['--observation-recovery'] !== undefined && !['0', '1'].includes(args['--observation-recovery']))
         throw new Error('bounded lifetime audit settings required');
     const sources = ['tools/belief_lifetime_audit.js', 'tools/planner_beliefs.js', 'tools/belief_state.js',

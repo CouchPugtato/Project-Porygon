@@ -163,6 +163,10 @@ class PersistentRecovery {
                         focused_ability_proposals: fitted.focused_ability_proposals || 0,
                         joint_anchor_proposals: fitted.joint_anchor_proposals || 0,
                         joint_anchor_improvements: fitted.joint_anchor_improvements || 0,
+                        build_history_searches: fitted.build_history_searches || 0,
+                        build_history_nodes: fitted.build_history_nodes || 0,
+                        build_history_improvements: fitted.build_history_improvements || 0,
+                        build_history_matches: fitted.build_history_matches || 0,
                         mechanical_proposals: fitted.mechanical_proposals || 0, coupled_proposals: fitted.coupled_proposals || 0};
                 const reason = fitted.best_mismatch?.kind || fitted.reason || fitted.assessment;
                 report.reasons[reason] = (report.reasons[reason] || 0) + 1;

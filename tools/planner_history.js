@@ -191,6 +191,10 @@ async function repairConditionedHistory(path, history, seed, budget) {
             }
             if (!result) result = conditionTransition(frame.position, choices, draw, expected, local);
             if (!result.supported) {
+                // failed continuations guide build search without becoming accepted histories
+                if (result.candidate) budget.onMismatch?.({position: frame.position,
+                    steps: frame.steps, choices, seed: draw, actual: result.candidate.observations[side],
+                    expected, boundary: index + 1});
                 if (result.candidate && result.best_loss < failedLoss) {
                     failedLoss = result.best_loss; failedObservation = result.candidate.observations[side];
                 }

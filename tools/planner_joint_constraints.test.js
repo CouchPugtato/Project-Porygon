@@ -4,11 +4,94 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createHybridFixture} = require('./fixtures/hybrid_cycle');
 const {capturePosition, advancePosition, playerObservation} = require('./position_simulator');
-const {damageVariables, damageFocus, orderFocus, withInvestment, jointStatAnchors, jointDamageRelations, coupledInvestments, transitionLoss, fitJointTransition} = require('./planner_joint_constraints');
+const {damageVariables, damageFocus, orderFocus, withInvestment, jointStatAnchors, jointDamageRelations, coupledInvestments, transitionLoss, needsHistorySearch, fitJointTransition, jointSettings} = require('./planner_joint_constraints');
 const {validateHypotheticalSet} = require('./hypothesis_legality');
 const {HybridPlanner} = require('./hybrid_planner');
+const {replayStep} = require('./planner_chance');
 
 const SEED = [351, 1, 2, 3];
+
+test('experimental build history search requires an explicit conditional replay setting', () => {
+    assert.equal(jointSettings({condition_chance: true}).build_history, false);
+    assert.equal(jointSettings({condition_chance: true, build_history: true}).build_history, true);
+    assert.throws(() => jointSettings({build_history: true}), /bounded joint/);
+    assert.throws(() => jointSettings({condition_chance: true, build_history: 1}), /bounded joint/);
+});
+
+test('history search targets earlier conflicts hidden durations capped healing and pending replacements', () => {
+    const diagnostic = {boundary: 3, start: 0, prior: {phase: 'move'},
+        actual: {log: ['|-damage|p2a: Snorlax|40/100']}, expected: {log: ['|-damage|p2a: Snorlax|41/100']}};
+    assert.equal(needsHistorySearch(diagnostic, 3), false);
+    assert.equal(needsHistorySearch(diagnostic, 4), true);
+    assert.equal(needsHistorySearch({...diagnostic, prior: {phase: 'switch'}}, 3), true);
+    assert.equal(needsHistorySearch({...diagnostic, expected: {log: ['|cant|p2a: Snorlax|slp']}}, 3), true);
+    assert.equal(needsHistorySearch({...diagnostic,
+        expected: {log: ['|-heal|p1a: Venusaur|300/301|[from] drain|[of] p2a: Snorlax']}}, 3), true);
+    assert.equal(needsHistorySearch({...diagnostic, actual: diagnostic.expected}, 3), false);
+    assert.equal(needsHistorySearch(null, 3), false);
+});
+
+test('a changed build revisits earlier hidden damage before accepting later capped healing', async () => {
+    const fixture = wrong => createHybridFixture({changeTeams: teams => {
+        [teams[0][0], teams[0][2]] = [teams[0][2], teams[0][0]];
+        teams[0][0].moves = ['growth', 'gigadrain', 'protect', 'sleeppowder'];
+        teams[0][1].moves = ['icebeam', 'protect', 'watergun', 'flipturn'];
+        Object.assign(teams[1][0], {level: 50, moves: ['bellydrum', 'protect', 'amnesia', 'rest'],
+            ivs: {hp: wrong ? 30 : 31, atk: 31, def: 31, spa: 31, spd: 31, spe: 31}});
+    }});
+    const actual = fixture(false), wrong = fixture(true);
+    try {
+        const before = playerObservation(actual, 'p1'), opening = capturePosition(actual, 'fixture');
+        const position = capturePosition(wrong, 'fixture');
+        const firstChoices = {p1: 'move 1, move 1 -1', p2: 'move 1, move 3'};
+        const secondChoices = {p1: 'move 1, move 3 1', p2: 'move 3, move 3'};
+        const choices = {p1: 'move 2 1, move 2', p2: 'move 3, move 3'};
+        const first = advancePosition(opening, firstChoices, {mode: 'sample', seed: SEED});
+        const seen = new Map();
+        let pair;
+        for (let index = 1; index < 128 && !pair; ++index) {
+            const seed = [419, index, 2, 3];
+            const next = advancePosition(first.position, secondChoices, {mode: 'sample', seed});
+            const hp = JSON.parse(next.position.state_json).sides[1].pokemon[0].hp;
+            const key = JSON.stringify(next.observations.p1), prior = seen.get(key);
+            if (prior && Math.round(prior.hp / 2) !== Math.round(hp / 2)) pair = [prior, {seed, next, hp}];
+            else seen.set(key, {seed, next, hp});
+        }
+        assert(pair, 'native damage rolls should hide different exact health behind one percentage');
+        const [truth, hypothesis] = pair;
+        const last = advancePosition(truth.next.position, choices, {mode: 'sample', seed: SEED});
+        assert.notDeepEqual(advancePosition(hypothesis.next.position, choices,
+            {mode: 'sample', seed: SEED}).observations.p1, last.observations.p1);
+        const failure = {opening_position: position,
+            history: {observations: [before, first.observations.p1, truth.next.observations.p1, last.observations.p1],
+                own_choices: [firstChoices.p1, secondChoices.p1, choices.p1]},
+            replay_steps: [{seed: SEED, choices: firstChoices}, {seed: hypothesis.seed, choices: secondChoices}],
+            simulation_trace: {position, choices, expected: last.observations.p1, seed: SEED}};
+        const original = structuredClone(failure);
+        const settings = {mechanics: true, condition_chance: true, build_history: true, persistent: true,
+            max_nodes: 2048, max_elapsed_ms: 10000, seeds: 1};
+        const report = await fitJointTransition(failure, null, settings);
+        assert(report.validation_gate_passed); assert(report.build_history_matches > 0);
+        assert(report.build_history_improvements > 0);
+        assert(report.build_history_nodes > 0 && report.build_history_nodes <= 512);
+        assert(report.build_history_searches <= 4); assert(report.proposals <= settings.max_nodes);
+        assert.notDeepEqual(JSON.parse(report.witness.opening.state_json).sides[1].pokemon[0].set,
+            JSON.parse(position.state_json).sides[1].pokemon[0].set);
+        let replay = report.witness.opening;
+        for (const [index, step] of report.witness.steps.entries()) {
+            const next = replayStep(replay, step);
+            assert.deepEqual(next.observations.p1, failure.history.observations[index + 1]);
+            replay = next.position;
+        }
+        assert.deepEqual(failure, original);
+        assert.equal(position.state_json, capturePosition(wrong, 'fixture').state_json);
+        const corrupt = structuredClone(failure);
+        corrupt.history.observations[2].request.side.pokemon[0].condition = '999/999';
+        const rejected = await fitJointTransition(corrupt, null, {...settings, max_nodes: 256});
+        assert.equal(rejected.validation_gate_passed, false); assert.deepEqual(rejected.witnesses, []);
+        assert(rejected.build_history_nodes <= 64); assert(rejected.proposals <= 256);
+    } finally { actual.destroy(); wrong.destroy(); }
+});
 
 test('joint stat restarts preserve unrelated builds moves items and abilities within the native effort budget', () => {
     const battle = createHybridFixture();
