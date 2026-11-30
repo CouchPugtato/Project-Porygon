@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createHybridFixture} = require('./fixtures/hybrid_cycle');
 const {capturePosition, advancePosition} = require('./position_simulator');
-const {rollReplay, diagnoseRolls, redirectAlternatives, itemConflictAlternatives, mechanicalAlternatives, investmentRanges} = require('./planner_mechanics');
+const {rollReplay, diagnoseRolls, redirectAlternatives, itemConflictAlternatives, damageInvestmentHints, mechanicalAlternatives, investmentRanges} = require('./planner_mechanics');
 const {fitJointTransition} = require('./planner_joint_constraints');
 const {observeBeliefs} = require('./belief_state');
 const {playerObservation} = require('./position_simulator');
@@ -13,6 +13,60 @@ const SEED = [378, 1, 2, 3];
 const choices = {p1: 'move 1 1, move 2', p2: 'move 3, move 3'};
 const budget = () => ({available: () => true, consume() {}});
 const loss = (actual, expected) => Number(JSON.stringify(actual) !== JSON.stringify(expected));
+
+test('damage hints use current friendly health and propose bounded stats in the observed direction', () => {
+    const sets = [{key: 'p2: Snorlax', set: {species: 'Snorlax', level: 100, nature: 'Hardy',
+        ivs: {atk: 16}, evs: {hp: 1}}}], original = structuredClone(sets);
+    const variables = [{key: 'p2: Snorlax', stat: 'atk'}, {key: 'p2: Snorlax', stat: 'spe'}];
+    const before = {log: ['|switch|p1a: Pikachu|Pikachu|100/100'],
+        request: {side: {pokemon: [{ident: 'p1: Pikachu', condition: '90/100'}]}}};
+    const prefix = [...before.log, '|move|p2a: Snorlax|Tackle|p1a: Pikachu'];
+    const expected = {log: [...prefix, '|-damage|p1a: Pikachu|79/100']};
+    const actual = {log: [...prefix, '|-damage|p1a: Pikachu|80/100']};
+    const hints = damageInvestmentHints(sets, variables, before, actual, expected);
+    assert.equal(hints.length, 1); assert.equal(hints[0].stat, 'atk');
+    assert.equal(hints[0].values[0], 40);
+    assert(hints[0].values.every(value => value > 16 && value <= 94));
+    assert.deepEqual(sets, original);
+    const lower = damageInvestmentHints(sets, variables, before, expected, actual);
+    assert(lower[0].values.every(value => value < 16));
+    assert.deepEqual(damageInvestmentHints(sets, variables, before, actual, actual), []);
+});
+
+test('damage hints skip capped hits fixed damage reordered events and indirect damage', () => {
+    const sets = [{key: 'p2: Snorlax', set: {species: 'Snorlax', ivs: {atk: 31}, evs: {hp: 1}}}];
+    const variables = [{key: 'p2: Snorlax', stat: 'atk'}];
+    const before = {log: [], request: {side: {pokemon: [{ident: 'p1: Pikachu', condition: '100/100'}]}}};
+    const expected = {log: ['|move|p2a: Snorlax|Tackle|p1a: Pikachu', '|-damage|p1a: Pikachu|80/100']};
+    for (const move of ['Seismic Toss', 'Body Press', 'Foul Play']) {
+        const a = {log: [expected.log[0].replace('Tackle', move), '|-damage|p1a: Pikachu|90/100']};
+        const b = {log: [a.log[0], expected.log[1]]};
+        assert.deepEqual(damageInvestmentHints(sets, variables, before, a, b), []);
+    }
+    const capped = {log: [expected.log[0], '|-damage|p1a: Pikachu|0 fnt']};
+    assert.deepEqual(damageInvestmentHints(sets, variables, before, capped, expected), []);
+    const reordered = {log: ['|move|p1a: Pikachu|Thunderbolt|p2a: Snorlax', '|-damage|p1a: Pikachu|90/100']};
+    assert.deepEqual(damageInvestmentHints(sets, variables, before, reordered, expected), []);
+    const indirect = {log: [expected.log[0], '|-damage|p1a: Pikachu|90/100|[from] Recoil']};
+    assert.deepEqual(damageInvestmentHints(sets, variables, before, indirect, expected), []);
+});
+
+test('public opponent health guides bulk downward without changing unrelated stats or fixed health', () => {
+    const sets = [{key: 'p2: Snorlax', set: {species: 'Snorlax', level: 100, nature: 'Careful',
+        ivs: {hp: 31, spd: 31, atk: 31}, evs: {hp: 1}}}];
+    const variables = ['hp', 'spd', 'atk'].map(stat => ({key: sets[0].key, stat}));
+    const before = {log: ['|switch|p2a: Snorlax|Snorlax|100/100']};
+    const prefix = [...before.log, '|move|p1a: Pikachu|Thunderbolt|p2a: Snorlax'];
+    const actual = {log: [...prefix, '|-damage|p2a: Snorlax|90/100']};
+    const expected = {log: [...prefix, '|-damage|p2a: Snorlax|80/100']};
+    const hints = damageInvestmentHints(sets, variables, before, actual, expected);
+    assert.deepEqual(hints.map(hint => hint.stat), ['hp', 'spd']);
+    assert(hints.every(hint => hint.values.every(value => value >= 0 && value < 31)));
+    assert.deepEqual(damageInvestmentHints(sets, variables, {log: []},
+        {log: actual.log.slice(1)}, {log: expected.log.slice(1)}), []);
+    const fixed = [{key: 'p2: Snorlax', set: {...sets[0].set, species: 'Shedinja'}}];
+    assert.deepEqual(damageInvestmentHints(fixed, [variables[0]], before, actual, expected), []);
+});
 
 test('item conflict proposals preserve revealed items friendly state and unrelated build parameters', () => {
     const sets = [{key: 'p2: Clefable', set: {species: 'Clefable', item: 'Toxic Orb',

@@ -113,6 +113,65 @@ function itemConflictAlternatives(sets, facts, before, actual, expected) {
     return [proposal];
 }
 
+function damageInvestmentHints(sets, variables, before, actual, expected) {
+    let move = null, attacker = null, index = before.log.length;
+    for (; index < expected.log.length; ++index) {
+        if (actual.log[index] !== expected.log[index]) break;
+        const parts = expected.log[index].split('|');
+        if (parts[1] === 'move') { move = Dex.moves.get(parts[3]); attacker = parts[2]; }
+    }
+    const hit = expected.log[index]?.split('|'), simulated = actual.log[index]?.split('|');
+    if (hit?.[1] !== '-damage' || simulated?.[1] !== '-damage' || hit.length !== 4 || simulated.length !== 4 ||
+            hit[2] !== simulated[2] || !move || !['Physical', 'Special'].includes(move.category) ||
+            move.damage || move.damageCallback || move.overrideOffensiveStat || move.overrideDefensiveStat ||
+            move.overrideOffensivePokemon || move.overrideDefensivePokemon) return [];
+    const key = ident => ident?.replace(/^(p[12])[ab]: /, '$1: ');
+    const health = condition => {
+        const match = /^(\d+)\/(\d+)/.exec(condition || '');
+        const fraction = match && Number(match[2]) > 0 ? Number(match[1]) / Number(match[2]) : null;
+        return Number.isFinite(fraction) && fraction >= 0 && fraction <= 1 ? fraction : null;
+    };
+    let previous = health(before.request?.side?.pokemon?.find(mon => mon.ident === key(hit[2]))?.condition);
+    // latest public health before this hit including earlier hits in the same turn
+    for (const line of expected.log.slice(previous === null ? 0 : before.log.length, index)) {
+        const parts = line.split('|');
+        if (key(parts[2]) !== key(hit[2])) continue;
+        if (['-damage', '-heal', '-sethp'].includes(parts[1])) previous = health(parts[3]);
+        if (['switch', 'drag'].includes(parts[1])) previous = health(parts[4]);
+    }
+    const observed = health(hit[3]), predicted = health(simulated[3]);
+    if (previous === null || observed === null || predicted === null ||
+            observed <= 0 || predicted <= 0 || observed === predicted || previous <= observed || previous <= predicted) return [];
+    const ratio = (previous - observed) / (previous - predicted);
+    const offense = move.category === 'Physical' ? 'atk' : 'spa';
+    const defense = move.category === 'Physical' ? 'def' : 'spd';
+    const hints = [];
+    for (const variable of variables) {
+        const attacking = variable.key === key(attacker) && variable.stat === offense;
+        const defending = variable.key === key(hit[2]) && ['hp', defense].includes(variable.stat);
+        if (!attacking && !defending) continue;
+        const set = sets.find(entry => entry.key === variable.key)?.set;
+        if (!set) continue;
+        const species = Dex.species.get(set.species), nature = Dex.natures.get(set.nature);
+        const level = set.level || 100, stat = variable.stat;
+        const center = (set.ivs?.[stat] ?? 31) + Math.floor((set.evs?.[stat] || 0) / 4);
+        const multiplier = nature.plus === stat ? 1.1 : nature.minus === stat ? 0.9 : 1;
+        const raw = effort => {
+            const base = Math.floor((2 * species.baseStats[stat] + effort) * level / 100);
+            if (stat === 'hp') return species.baseStats.hp === 1 ? 1 : base + level + 10;
+            return Math.floor((base + 5) * multiplier);
+        };
+        const desired = raw(center) * (attacking ? ratio : 1 / ratio);
+        // approximate ratios for proposals only with rounding modifiers and coupled stats left to native replay
+        const values = Array.from({length: 95}, (_, effective) => effective)
+            .filter(value => (raw(value) - raw(center)) * (desired - raw(center)) > 0)
+            .sort((a, b) => Math.abs(raw(a) - desired) - Math.abs(raw(b) - desired) || Math.abs(a - center) - Math.abs(b - center))
+            .slice(0, 3);
+        if (values.length) hints.push({...variable, values});
+    }
+    return hints;
+}
+
 function mechanicalAlternatives(sets, facts, variables, speedFirst) {
     const proposals = [];
     const add = (entry, field, value) => {
@@ -146,4 +205,4 @@ function investmentRanges(candidates, variables) {
     });
 }
 
-module.exports = {rollReplay, diagnoseRolls, redirectAlternatives, itemConflictAlternatives, mechanicalAlternatives, investmentRanges};
+module.exports = {rollReplay, diagnoseRolls, redirectAlternatives, itemConflictAlternatives, damageInvestmentHints, mechanicalAlternatives, investmentRanges};

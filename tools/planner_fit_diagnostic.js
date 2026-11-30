@@ -84,7 +84,7 @@ function outcomeIdentity(report) {
             steps: witness.steps, position: positionIdentity(witness.position)}))});
 }
 
-async function fixedWorkFit(failure, {nativeReplays = 64, causalItems = false, safetyMilliseconds = 20000} = {},
+async function fixedWorkFit(failure, {nativeReplays = 64, causalItems = false, guidedDamage = false, safetyMilliseconds = 20000} = {},
     gate = null, now = () => performance.now()) {
     if (!Number.isInteger(nativeReplays) || nativeReplays < 1 || nativeReplays > 8192 ||
             !Number.isFinite(safetyMilliseconds) || safetyMilliseconds < 1 || safetyMilliseconds > 60000)
@@ -94,7 +94,7 @@ async function fixedWorkFit(failure, {nativeReplays = 64, causalItems = false, s
     const available = () => { if (now() - started >= safetyMilliseconds) stopped = true; return !stopped; };
     const guardedGate = gate ? {waitForCapacity: () => gate.waitForCapacity(available)} : null;
     const report = await fitJointTransition(failure, guardedGate, {mechanics: true, condition_chance: true,
-        native_budget: true, causal_items: causalItems, candidate_pool: true, build_history: true,
+        native_budget: true, causal_items: causalItems, guided_damage: guidedDamage, candidate_pool: true, build_history: true,
         persistent: true, max_nodes: nativeReplays, max_elapsed_ms: 60000, max_boundaries: 128, seeds: 1},
     available, () => 0);
     const elapsed = now() - started;
@@ -105,18 +105,22 @@ async function fixedWorkFit(failure, {nativeReplays = 64, causalItems = false, s
         input_sha256: original, outcome_sha256: outcomeIdentity(report), verified: !inconclusive && report.validation_gate_passed === true,
         matched_boundaries: report.matched_boundaries || 0, best_loss: report.best_loss ?? null,
         native_replays: report.native_replays || 0, item_proposals: report.item_conflict_proposals || 0,
+        damage_proposals: report.guided_damage_proposals || 0,
         mismatch: report.best_mismatch || null, elapsed_seconds: elapsed / 1000};
 }
 
 async function main(argv) {
     const args = {};
     for (let index = 0; index < argv.length; index += 2) {
-        if (!['--run-name', '--cases', '--max-native-replays', '--repeats', '--safety-seconds'].includes(argv[index]) || !argv[index + 1])
+        if (!['--run-name', '--cases', '--max-native-replays', '--repeats', '--safety-seconds', '--proposal-mode'].includes(argv[index]) || !argv[index + 1])
             throw new Error('expected fixed fit diagnostic options');
         args[argv[index]] = argv[index + 1];
     }
     const nativeReplays = Number(args['--max-native-replays'] || 64), repeats = Number(args['--repeats'] || 2);
     const safetyMilliseconds = Number(args['--safety-seconds'] || 20) * 1000;
+    const mode = args['--proposal-mode'] || 'items';
+    if (!['items', 'damage'].includes(mode)) throw new Error('proposal mode must be items or damage');
+    const proposalName = mode === 'items' ? 'causal_items' : 'guided_damage';
     if (!Number.isInteger(repeats) || repeats < 2 || repeats > 4) throw new Error('diagnostic repeats must be between two and four');
     const sources = Object.keys(require.cache).filter(file => file.startsWith(__dirname + path.sep))
         .map(file => path.relative(path.resolve(__dirname, '..'), file));
@@ -136,29 +140,33 @@ async function main(argv) {
         const results = [];
         for (const entry of cases) {
             const variants = {};
-            for (const causalItems of [false, true]) {
+            for (const enabled of [false, true]) {
                 const trials = [];
                 for (let repeat = 0; repeat < repeats; ++repeat) {
                     await gate.waitForCapacity();
-                    trials.push(await fixedWorkFit(entry.failure, {nativeReplays, causalItems, safetyMilliseconds}, gate));
+                    trials.push(await fixedWorkFit(entry.failure, {nativeReplays,
+                        causalItems: mode === 'items' ? enabled : true, guidedDamage: mode === 'damage' && enabled,
+                        safetyMilliseconds}, gate));
                 }
                 const completed = trials.every(trial => trial.status === 'completed');
-                variants[causalItems ? 'causal_items' : 'baseline'] = {trials,
+                variants[enabled ? proposalName : 'baseline'] = {trials,
                     reproducible: completed && new Set(trials.map(trial => trial.outcome_sha256)).size === 1};
             }
             results.push({name: entry.name, scope: entry.scope, variants});
             await writeJsonAtomic(path.join(context.directory, 'progress.json'), {nativeReplays, repeats, results});
             console.log(`[fixed-fit] cases=${results.length}/${cases.length} case=${entry.name} ` +
-                `baseline=${variants.baseline.trials[0].verified} causal_items=${variants.causal_items.trials[0].verified}`);
+                `baseline=${variants.baseline.trials[0].verified} ${proposalName}=${variants[proposalName].trials[0].verified}`);
         }
         const reproducible = results.every(row => Object.values(row.variants).every(v => v.reproducible));
-        const summary = Object.fromEntries(['baseline', 'causal_items'].map(name => [name, {
+        const summary = Object.fromEntries(['baseline', proposalName].map(name => [name, {
             verified_cases: results.filter(row => row.variants[name].reproducible && row.variants[name].trials[0].verified).length,
             native_replays_first_trials: results.reduce((sum, row) => sum + row.variants[name].trials[0].native_replays, 0)}]));
         return {diagnostic: 'fixed_native_work_fit', passed: reproducible, reproducible, summary,
             frozen_cases_sha256: hash(cases),
             native_replay_ceiling: nativeReplays, repeats, results, safety_milliseconds: safetyMilliseconds,
-            safety_stops_are_inconclusive: true, candidate_quality_scope: 'unobserved item effect conflicts',
+            safety_stops_are_inconclusive: true, proposal_mode: mode,
+            causal_items_enabled_in_both_variants: mode === 'damage',
+            candidate_quality_scope: mode === 'items' ? 'unobserved item effect conflicts' : 'damage guided stat proposals',
             failure: reproducible ? null : 'a trial was not repeatable or hit the safety watchdog',
             training_eligible: false, strength_claim: false, historical_confirmed_random_win_rate: 0.597};
     }, sources);

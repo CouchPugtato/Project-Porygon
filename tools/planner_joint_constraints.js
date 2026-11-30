@@ -10,7 +10,7 @@ const {nextSeed, choiceFailure, observedResponses, queuedEvidence} = require('./
 const {observeBeliefs, sampleRevealedSets} = require('./belief_state');
 const {mismatchEvidence} = require('./planner_evidence');
 const {UnsupportedPlannerRequest} = require('./planner_actions');
-const {diagnoseRolls, redirectAlternatives, itemConflictAlternatives, mechanicalAlternatives, investmentRanges} = require('./planner_mechanics');
+const {diagnoseRolls, redirectAlternatives, itemConflictAlternatives, damageInvestmentHints, mechanicalAlternatives, investmentRanges} = require('./planner_mechanics');
 const {conditionTransition, replayStep} = require('./planner_chance');
 const {moveCompletions} = require('./planner_move_completion');
 const {repairConditionedHistory} = require('./planner_history');
@@ -239,10 +239,10 @@ function jointSettings(options = {}) {
     const settings = {max_nodes: 2048, max_elapsed_ms: 5000, seeds: 16, particles: 1,
         max_boundaries: 8, max_attempts: 3, max_total_ms: 10000, persistent: false, mechanics: false,
         move_completion: false, condition_chance: false, build_history: false, candidate_pool: false,
-        native_budget: false, candidate_time_slices: false, causal_items: false, seed: [351, 1, 2, 3], ...options};
+        native_budget: false, candidate_time_slices: false, causal_items: false, guided_damage: false, seed: [351, 1, 2, 3], ...options};
     if (Object.keys(settings).some(key => !['max_nodes', 'max_elapsed_ms', 'seeds', 'particles', 'seed',
         'max_boundaries', 'max_attempts', 'max_total_ms', 'persistent', 'mechanics', 'move_completion', 'condition_chance', 'build_history',
-        'candidate_pool', 'native_budget', 'candidate_time_slices', 'causal_items'].includes(key)) ||
+        'candidate_pool', 'native_budget', 'candidate_time_slices', 'causal_items', 'guided_damage'].includes(key)) ||
             typeof settings.persistent !== 'boolean' || typeof settings.mechanics !== 'boolean' ||
             typeof settings.move_completion !== 'boolean' || settings.move_completion && !settings.persistent ||
             typeof settings.condition_chance !== 'boolean' ||
@@ -251,6 +251,7 @@ function jointSettings(options = {}) {
             typeof settings.native_budget !== 'boolean' ||
             typeof settings.candidate_time_slices !== 'boolean' || settings.candidate_time_slices && !settings.candidate_pool ||
             typeof settings.causal_items !== 'boolean' || settings.causal_items && !settings.mechanics ||
+            typeof settings.guided_damage !== 'boolean' || settings.guided_damage && (!settings.mechanics || !settings.condition_chance) ||
             !Number.isInteger(settings.max_nodes) || settings.max_nodes < 1 || settings.max_nodes > 8192 ||
             !Number.isInteger(settings.max_elapsed_ms) || settings.max_elapsed_ms < 1 || settings.max_elapsed_ms > 60000 ||
             !Number.isInteger(settings.seeds) || settings.seeds < 1 || settings.seeds > 64 ||
@@ -338,6 +339,7 @@ async function fitJointTransition(failure, gate, options = {}, externallyAvailab
     report.candidate_roots = 0;
     report.candidate_time_yields = 0;
     report.item_conflict_proposals = 0;
+    report.guided_damage_proposals = 0;
     report.candidate_attempts = [];
     const visitedRoots = new Set();
     const pool = settings.candidate_pool ? new CandidatePool() : null;
@@ -610,6 +612,24 @@ async function fitJointTransition(failure, gate, options = {}, externallyAvailab
                 if (current !== previous) continue;
                 const focused = focusFor(current), focusKey = JSON.stringify(focused);
                 const changedFocus = () => JSON.stringify(focusFor(current)) !== focusKey;
+                if (settings.guided_damage) {
+                    const diagnostic = current.diagnostic;
+                    const hints = damageInvestmentHints(current.sets, focused,
+                        diagnostic.prior, diagnostic.actual, diagnostic.expected);
+                    for (const variable of hints) {
+                        for (const value of variable.values) {
+                            if (!available() || complete() || focusedTrials >= 32) break;
+                            const proposal = withInvestment(current.sets, variable, value);
+                            if (!proposal) continue;
+                            ++focusedTrials; ++report.guided_damage_proposals;
+                            const candidate = await evaluate(proposal, seed, 16, current);
+                            if (candidate && candidate.loss < current.loss) current = candidate;
+                            if (changedFocus()) break;
+                        }
+                        if (changedFocus()) break;
+                    }
+                    if (changedFocus()) continue;
+                }
                 // reassess the first conflict after an improvement exposes another mechanism
                 // nearby stat proposals still require an exact whole history replay
                 for (const variable of focused) {

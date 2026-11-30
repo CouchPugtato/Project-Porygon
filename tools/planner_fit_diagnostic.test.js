@@ -62,3 +62,19 @@ test('frozen observation cases expose player choices without fixture opponent co
     assert.equal(first.status, 'completed'); assert.equal(first.outcome_sha256, second.outcome_sha256);
     assert(first.native_replays <= 32); assert.equal(first.verified, false);
 });
+
+test('damage guided proposals verify a mixed hidden build case inside an identical replay ceiling', async () => {
+    const {failure} = observationFixture(17, 1), original = structuredClone(failure);
+    const settings = {nativeReplays: 1024, causalItems: true};
+    const baseline = await fixedWorkFit(failure, settings);
+    const guided = await fixedWorkFit(failure, {...settings, guidedDamage: true});
+    assert.equal(baseline.status, 'completed'); assert.equal(guided.status, 'completed');
+    assert.equal(baseline.verified, false); assert.equal(guided.verified, true);
+    assert(guided.damage_proposals > 0); assert(guided.native_replays <= settings.nativeReplays);
+    const repeated = await fixedWorkFit(failure, {...settings, guidedDamage: true});
+    assert.equal(guided.outcome_sha256, repeated.outcome_sha256);
+    const corrupt = structuredClone(failure);
+    corrupt.history.observations.at(-1).request.side.pokemon[0].condition = '999/999';
+    const rejected = await fixedWorkFit(corrupt, {...settings, nativeReplays: 128, guidedDamage: true});
+    assert.equal(rejected.verified, false); assert.deepEqual(failure, original);
+});
