@@ -18,6 +18,7 @@ const {
     choicesDiffer,
     continuationSeed,
     cpuPercentBetween,
+    createResourceGate,
     drivePlayer,
     equalPrefix,
     limitUtf8,
@@ -305,6 +306,58 @@ test('resource measurements and failure logs stay bounded', () => {
     assert.equal(long.originalBytes, 1024);
     assert.match(long.text, /\[truncated\]$/);
     assert.ok(Buffer.byteLength(long.text, 'utf8') < 300);
+});
+
+function resourceClock(cpu, memory = [20]) {
+    let time = 0, cpuReads = 0, memoryReads = 0;
+    const sleeps = [], logs = [];
+    return {sleeps, logs, advance: milliseconds => { time += milliseconds; }, reads: () => cpuReads,
+        dependencies: {now: () => time,
+            readCpu: () => structuredClone(cpu[Math.min(cpuReads++, cpu.length - 1)]),
+            readMemory: () => memory[Math.min(memoryReads++, memory.length - 1)],
+            sleep: async milliseconds => { sleeps.push(milliseconds); time += milliseconds; },
+            log: message => logs.push(message)}};
+}
+
+const RESOURCE_LIMITS = {maxSystemMemoryPercent: 65, maxSystemCpuPercent: 65,
+    resourceCheckSeconds: 2, launchStaggerMilliseconds: 100};
+
+test('frequent capacity checks retain the full cpu sampling window rather than millisecond spikes', async () => {
+    const clock = resourceClock([{idle: 0, total: 0}, {idle: 1900, total: 2000},
+        {idle: 3800, total: 4000}]);
+    const gate = createResourceGate(RESOURCE_LIMITS, clock.dependencies);
+    await gate.waitForCapacity();
+    assert.deepEqual(clock.sleeps, [2000]); assert.equal(clock.reads(), 2);
+    for (let index = 0; index < 1000; ++index) {
+        clock.advance(1); await gate.waitForCapacity();
+    }
+    assert.equal(clock.reads(), 2); assert.deepEqual(clock.logs, []);
+    clock.advance(1000); await gate.waitForCapacity();
+    assert.equal(clock.reads(), 3); assert.deepEqual(clock.sleeps, [2000]);
+});
+
+test('sustained cpu pressure still pauses and names cpu as the cause despite low memory', async () => {
+    const clock = resourceClock([{idle: 0, total: 0}, {idle: 0, total: 2000}, {idle: 1600, total: 4000}], [10]);
+    await createResourceGate(RESOURCE_LIMITS, clock.dependencies).waitForCapacity();
+    assert.deepEqual(clock.sleeps, [2000, 2000]);
+    assert.equal(clock.logs.length, 1); assert.match(clock.logs[0], /reason=cpu memory=10\.0%\/65% cpu=100\.0%\/65%/);
+});
+
+test('memory pressure blocks immediately before cpu warmup without raising either limit', async () => {
+    const clock = resourceClock([{idle: 0, total: 0}, {idle: 1900, total: 2000}], [80, 20]);
+    await createResourceGate(RESOURCE_LIMITS, clock.dependencies).waitForCapacity();
+    assert.deepEqual(clock.sleeps, [2000]);
+    assert.match(clock.logs[0], /reason=memory memory=80\.0%\/65% cpu=warming\/65%/);
+});
+
+test('serialized launch staggering survives cached sampling and capacity checks add no launch delay', async () => {
+    const clock = resourceClock([{idle: 0, total: 0}, {idle: 1900, total: 2000}]);
+    const gate = createResourceGate(RESOURCE_LIMITS, clock.dependencies);
+    await Promise.all([gate.waitForLaunch(), gate.waitForLaunch(), gate.waitForCapacity()]);
+    assert.deepEqual(clock.sleeps, [2000, 100]); assert.deepEqual(clock.logs, []);
+    const unlimited = resourceClock([{idle: 0, total: 0}]);
+    await createResourceGate({...RESOURCE_LIMITS, maxSystemCpuPercent: 100}, unlimited.dependencies).waitForCapacity();
+    assert.equal(unlimited.reads(), 0); assert.deepEqual(unlimited.sleeps, []);
 });
 
 test('Showdown seed tuples are deterministic and attempt-specific', () => {

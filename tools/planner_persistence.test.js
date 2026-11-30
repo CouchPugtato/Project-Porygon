@@ -30,6 +30,15 @@ test('a successful last allowed history search is not reported as a failed exhau
         assert(report.verified); assert.equal(report.stage, 'history_fit');
         assert.equal(report.search_attempted, true); assert.equal(report.search_attempts, 1);
         assert.equal(report.search_limit_reached, false);
+        const nativeRecovery = new PersistentRecovery({...recovery.settings,
+            native_budget: true, candidate_pool: true, max_nodes: 512});
+        nativeRecovery.remember({...beliefs, history: {observations: [before], own_choices: []}});
+        const nativeReport = await nativeRecovery.recover(beliefs, next.observations.p2, choices.p2);
+        assert(nativeReport.verified); assert.equal(nativeReport.fit_budget_unit, 'native_replays');
+        assert(nativeReport.fit_native_replays > 0 && nativeReport.fit_native_replays <= 512);
+        assert.equal(nativeReport.fit_nodes, nativeReport.fit_native_replays);
+        assert(nativeReport.candidate_pool_peak_entries > 0 && nativeReport.candidate_pool_peak_entries <= 4);
+        assert(nativeReport.candidate_pool_peak_bytes <= 512 * 1024);
     } finally { actual.destroy(); wrong.destroy(); }
 });
 

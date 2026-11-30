@@ -184,7 +184,8 @@ async function repairConditionedHistory(path, history, seed, budget) {
             if (path.steps[index]) {
                 try {
                     const step = {...path.steps[index], choices};
-                    const replayed = replayStep(frame.position, step); budget.consume();
+                    budget.consume();
+                    const replayed = replayStep(frame.position, step);
                     if (isDeepStrictEqual(replayed.observations[side], expected))
                         result = {supported: true, position: replayed.position, step};
                 } catch (error) { if (!/chance tape|choice|complete native choices/.test(error.message)) throw error; }

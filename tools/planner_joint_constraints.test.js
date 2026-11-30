@@ -16,6 +16,10 @@ test('experimental build history search requires an explicit conditional replay 
     assert.equal(jointSettings({condition_chance: true, build_history: true}).build_history, true);
     assert.throws(() => jointSettings({build_history: true}), /bounded joint/);
     assert.throws(() => jointSettings({condition_chance: true, build_history: 1}), /bounded joint/);
+    assert.equal(jointSettings().candidate_pool, false);
+    assert.equal(jointSettings().native_budget, false);
+    assert.throws(() => jointSettings({candidate_pool: true, condition_chance: true}), /bounded joint/);
+    assert.throws(() => jointSettings({native_budget: 1}), /bounded joint/);
 });
 
 test('history search targets earlier conflicts hidden durations capped healing and pending replacements', () => {
@@ -38,6 +42,7 @@ test('a changed build revisits earlier hidden damage before accepting later capp
         teams[0][1].moves = ['icebeam', 'protect', 'watergun', 'flipturn'];
         Object.assign(teams[1][0], {level: 50, moves: ['bellydrum', 'protect', 'amnesia', 'rest'],
             ivs: {hp: wrong ? 30 : 31, atk: 31, def: 31, spa: 31, spd: 31, spe: 31}});
+        teams[1][1].ivs = {hp: 31, atk: wrong ? 0 : 31, def: 31, spa: 31, spd: 31, spe: 31};
     }});
     const actual = fixture(false), wrong = fixture(true);
     try {
@@ -90,6 +95,45 @@ test('a changed build revisits earlier hidden damage before accepting later capp
         const rejected = await fitJointTransition(corrupt, null, {...settings, max_nodes: 256});
         assert.equal(rejected.validation_gate_passed, false); assert.deepEqual(rejected.witnesses, []);
         assert(rejected.build_history_nodes <= 64); assert(rejected.proposals <= 256);
+        const paired = await fitJointTransition(failure, null,
+            {...settings, candidate_pool: true, native_budget: true});
+        assert(paired.validation_gate_passed); assert(paired.candidate_history_reuses > 0);
+        assert(paired.candidate_pool.entries <= 4); assert(paired.candidate_pool.bytes <= 512 * 1024);
+        assert(paired.native_replays <= settings.max_nodes);
+        replay = paired.witness.opening;
+        for (const [index, step] of paired.witness.steps.entries()) {
+            const next = replayStep(replay, step);
+            assert.deepEqual(next.observations.p1, failure.history.observations[index + 1]); replay = next.position;
+        }
+        const invalidPaired = await fitJointTransition(corrupt, null,
+            {...settings, candidate_pool: true, native_budget: true, max_nodes: 64});
+        assert.equal(invalidPaired.validation_gate_passed, false);
+        assert.deepEqual(invalidPaired.witnesses, []); assert(invalidPaired.native_replays <= 64);
+        // a later attack introduces another build correction after the hidden healing history
+        // both searches receive the same native replay ceiling including final verification
+        const replacementChoices = {p2: 'switch 3, pass'};
+        const replacement = advancePosition(last.position, replacementChoices, {mode: 'sample', seed: SEED});
+        const finalChoices = {p1: 'move 1, move 2', p2: 'move 3 -2, move 1 1'};
+        const final = advancePosition(replacement.position, finalChoices, {mode: 'sample', seed: SEED});
+        const successive = structuredClone(failure);
+        successive.history.observations.push(replacement.observations.p1, final.observations.p1);
+        successive.history.own_choices.push(null, finalChoices.p1);
+        successive.replay_steps.push({seed: SEED, choices}, {seed: SEED, choices: replacementChoices});
+        successive.simulation_trace = {position, choices: finalChoices, expected: final.observations.p1, seed: SEED};
+        const successiveOriginal = structuredClone(successive);
+        const budget = {...settings, native_budget: true, max_nodes: 256};
+        const reset = await fitJointTransition(successive, null, budget);
+        const retained = await fitJointTransition(successive, null, {...budget, candidate_pool: true});
+        assert.equal(reset.validation_gate_passed, false);
+        assert(retained.validation_gate_passed, JSON.stringify({loss: retained.best_loss, replays: retained.native_replays}));
+        assert(retained.candidate_history_reuses > 0);
+        assert(reset.native_replays <= 256 && retained.native_replays <= 256);
+        replay = retained.witness.opening;
+        for (const [index, step] of retained.witness.steps.entries()) {
+            const next = replayStep(replay, step);
+            assert.deepEqual(next.observations.p1, successive.history.observations[index + 1]); replay = next.position;
+        }
+        assert.deepEqual(successive, successiveOriginal);
     } finally { actual.destroy(); wrong.destroy(); }
 });
 
@@ -377,12 +421,31 @@ test('joint fit preserves a known complete transition and records a reproducible
         const failure = control(battle), original = structuredClone(failure);
         const report = await fitJointTransition(failure, null, {max_nodes: 1, seeds: 1});
         assert(report.validation_gate_passed); assert(report.independently_verified);
-        assert.equal(report.native_replays, 1); assert.equal(report.best_loss, 0);
+        assert.equal(report.native_replays, 2); assert.equal(report.best_loss, 0);
         const result = advancePosition(report.witness.opening, report.witness.choices,
             {mode: 'sample', seed: report.witness.seed});
         assert.deepEqual(result.observations.p1, failure.simulation_trace.expected);
         assert.deepEqual(result.position, report.witness.position);
         assert.deepEqual(failure, original);
+    } finally { battle.destroy(); }
+});
+
+test('native replay limits include independent verification and never publish an unchecked match', async () => {
+    const battle = createHybridFixture();
+    try {
+        const failure = control(battle);
+        const insufficient = await fitJointTransition(failure, null, {native_budget: true, max_nodes: 1, seeds: 1});
+        assert.equal(insufficient.native_replays, 1); assert.equal(insufficient.validation_gate_passed, false);
+        assert.deepEqual(insufficient.witnesses, []);
+        const enough = await fitJointTransition(failure, null, {native_budget: true, max_nodes: 2, seeds: 1});
+        assert.equal(enough.native_replays, 2); assert(enough.validation_gate_passed);
+        const corrupt = structuredClone(failure);
+        corrupt.history.observations.at(-1).request.side.pokemon[0].condition = '999/999';
+        const alternatives = await fitJointTransition(corrupt, null, {native_budget: true,
+            candidate_pool: true, condition_chance: true, mechanics: true, max_nodes: 16, seeds: 4});
+        assert(alternatives.seed_attempts > 1); assert(alternatives.candidate_roots > 0);
+        assert(alternatives.native_replays <= 16); assert.equal(alternatives.validation_gate_passed, false);
+        assert.deepEqual(alternatives.witnesses, []);
     } finally { battle.destroy(); }
 });
 

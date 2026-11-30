@@ -85,7 +85,9 @@ class PersistentRecovery {
         const report = {boundary: boundary + 1, transition_index: boundary, turn: view.turn, stage: 'chance', verified: false, nodes: 0,
             chance_nodes: 0, fit_nodes: 0, matched_boundaries: 0, reasons: {}, witnesses: [], bank_entries: this.bank.entries.length,
             roll_diagnostics: [], investment_constraints: [], move_nodes: 0, move_completions: [],
-            history_nodes: 0, history_backtracks: 0};
+            history_nodes: 0, history_backtracks: 0, fit_native_replays: 0,
+            fit_budget_unit: this.settings.native_budget ? 'native_replays' : 'proposal_work',
+            candidate_history_reuses: 0, candidate_roots: 0, candidate_pool_peak_entries: 0, candidate_pool_peak_bytes: 0};
         const available = () => externallyAvailable() && performance.now() - started < Math.min(remaining, this.settings.max_elapsed_ms);
         if (this.settings.move_completion) {
             const moveStarted = performance.now();
@@ -145,14 +147,22 @@ class PersistentRecovery {
             const roots = this.bank.entries.slice(0, 3);
             for (const [index, entry] of roots.entries()) {
                 if (!available()) break;
+                const fitNodes = this.settings.native_budget ? this.settings.max_nodes - report.fit_nodes : this.settings.max_nodes;
+                if (fitNodes < 1) break;
                 const time = Math.floor(Math.min(remaining, this.settings.max_elapsed_ms) - (performance.now() - started));
                 if (time < 1) break;
                 const failure = {history: beliefs.history, opening_position: entry.path.opening, replay_steps: entry.path.steps,
                     simulation_trace: {position: entry.path.opening, seed: this.settings.seed, expected: view,
                         choices: typeof acceptedOwn === 'string' ? {[view.side]: acceptedOwn} : {}}};
                 const fitted = await fitJointTransition(failure, gate, {...this.settings,
+                    max_nodes: fitNodes,
                     max_elapsed_ms: Math.max(1, Math.floor(index === 0 && roots.length > 1 ? time * 0.75 : time / (roots.length - index)))}, available);
-                report.fit_nodes += fitted.proposals || 0;
+                report.fit_nodes += (this.settings.native_budget ? fitted.native_replays : fitted.proposals) || 0;
+                report.fit_native_replays += fitted.native_replays || 0;
+                report.candidate_history_reuses += fitted.candidate_history_reuses || 0;
+                report.candidate_roots += fitted.candidate_roots || 0;
+                report.candidate_pool_peak_entries = Math.max(report.candidate_pool_peak_entries, fitted.candidate_pool?.entries || 0);
+                report.candidate_pool_peak_bytes = Math.max(report.candidate_pool_peak_bytes, fitted.candidate_pool?.bytes || 0);
                 report.roll_diagnostics.push(...(fitted.roll_diagnostics || []));
                 if (fitted.investment_constraints) report.investment_constraints.push(fitted.investment_constraints);
                 report.matched_boundaries = Math.max(report.matched_boundaries, fitted.matched_boundaries || 0);

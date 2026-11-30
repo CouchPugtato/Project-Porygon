@@ -8,6 +8,7 @@ const os = require('os');
 const path = require('path');
 const readline = require('readline');
 const {spawn} = require('child_process');
+const {performance} = require('node:perf_hooks');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const CLIENT_EXE = path.join(REPO_ROOT, 'build-fresh', 'showdown_client.exe');
@@ -1446,11 +1447,20 @@ function delay(milliseconds) {
     return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
 
-function createResourceGate(options) {
+function createResourceGate(options, dependencies = {}) {
+    const readCpu = dependencies.readCpu || cpuTimes;
+    const readMemory = dependencies.readMemory || memoryUsedPercent;
+    const now = dependencies.now || (() => performance.now());
+    const sleep = dependencies.sleep || delay;
+    const log = dependencies.log || (message => console.log(message));
+    const sampleMilliseconds = options.resourceCheckSeconds * 1000;
+    const checkCpu = options.maxSystemCpuPercent < 100;
     let queue = Promise.resolve();
-    let previousCpuTimes = cpuTimes();
+    let previousCpuTimes = checkCpu ? readCpu() : null;
+    let sampledAt = now();
+    let cpuPercent = null;
     let nextLaunchAt = 0;
-    let lastPauseLogAt = 0;
+    let lastPauseLogAt = -Infinity;
 
     async function wait(staggerLaunch) {
         const previous = queue;
@@ -1459,28 +1469,40 @@ function createResourceGate(options) {
         await previous;
         try {
             while (true) {
-                const currentCpuTimes = cpuTimes();
-                const cpuPercent = cpuPercentBetween(previousCpuTimes, currentCpuTimes);
-                const memoryPercent = memoryUsedPercent();
-                previousCpuTimes = currentCpuTimes;
-                if (memoryPercent <= options.maxSystemMemoryPercent &&
-                        cpuPercent <= options.maxSystemCpuPercent) break;
-                const now = Date.now();
-                if (now - lastPauseLogAt >= 10000) {
-                    console.log(
-                        `[counterfactual] resource pause memory=${memoryPercent.toFixed(1)}%/` +
-                        `${options.maxSystemMemoryPercent}% cpu=${cpuPercent.toFixed(1)}%/` +
+                const measuredAt = now();
+                const memoryPercent = readMemory();
+                // full sampling windows despite frequent checks from active searches
+                // cached cpu readings between windows without resetting idle counters
+                if (checkCpu && measuredAt - sampledAt >= sampleMilliseconds) {
+                    const current = readCpu();
+                    cpuPercent = cpuPercentBetween(previousCpuTimes, current);
+                    previousCpuTimes = current;
+                    sampledAt = measuredAt;
+                }
+                const memoryHigh = memoryPercent > options.maxSystemMemoryPercent;
+                const cpuHigh = checkCpu && cpuPercent !== null && cpuPercent > options.maxSystemCpuPercent;
+                if (!memoryHigh && checkCpu && cpuPercent === null) {
+                    await sleep(Math.max(1, sampleMilliseconds - (measuredAt - sampledAt)));
+                    continue;
+                }
+                if (!memoryHigh && !cpuHigh) break;
+                if (measuredAt - lastPauseLogAt >= 10000) {
+                    const reason = [memoryHigh && 'memory', cpuHigh && 'cpu'].filter(Boolean).join('+');
+                    const cpuReading = !checkCpu ? 'disabled' : cpuPercent === null ? 'warming' : `${cpuPercent.toFixed(1)}%`;
+                    log(
+                        `[counterfactual] resource pause reason=${reason} memory=${memoryPercent.toFixed(1)}%/` +
+                        `${options.maxSystemMemoryPercent}% cpu=${cpuReading}/` +
                         `${options.maxSystemCpuPercent}%`
                     );
-                    lastPauseLogAt = now;
+                    lastPauseLogAt = measuredAt;
                 }
-                await delay(options.resourceCheckSeconds * 1000);
+                await sleep(sampleMilliseconds);
             }
             // existing process work needs capacity checks without a new launch delay
             if (staggerLaunch) {
-                const stagger = nextLaunchAt - Date.now();
-                if (stagger > 0) await delay(stagger);
-                nextLaunchAt = Date.now() + options.launchStaggerMilliseconds;
+                const stagger = nextLaunchAt - now();
+                if (stagger > 0) await sleep(stagger);
+                nextLaunchAt = now() + options.launchStaggerMilliseconds;
             }
         } finally { release(); }
     }
