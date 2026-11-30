@@ -20,6 +20,8 @@ test('experimental build history search requires an explicit conditional replay 
     assert.equal(jointSettings().native_budget, false);
     assert.throws(() => jointSettings({candidate_pool: true, condition_chance: true}), /bounded joint/);
     assert.throws(() => jointSettings({native_budget: 1}), /bounded joint/);
+    assert.equal(jointSettings().candidate_time_slices, false);
+    assert.throws(() => jointSettings({candidate_time_slices: true}), /bounded joint/);
 });
 
 test('history search targets earlier conflicts hidden durations capped healing and pending replacements', () => {
@@ -439,6 +441,9 @@ test('native replay limits include independent verification and never publish an
         assert.deepEqual(insufficient.witnesses, []);
         const enough = await fitJointTransition(failure, null, {native_budget: true, max_nodes: 2, seeds: 1});
         assert.equal(enough.native_replays, 2); assert(enough.validation_gate_passed);
+        const sharedProof = await fitJointTransition(failure, null, {native_budget: true, max_nodes: 2, seeds: 4,
+            mechanics: true, condition_chance: true, candidate_pool: true, candidate_time_slices: true});
+        assert(sharedProof.validation_gate_passed); assert.equal(sharedProof.native_replays, 2);
         const corrupt = structuredClone(failure);
         corrupt.history.observations.at(-1).request.side.pokemon[0].condition = '999/999';
         const alternatives = await fitJointTransition(corrupt, null, {native_budget: true,
@@ -446,6 +451,33 @@ test('native replay limits include independent verification and never publish an
         assert(alternatives.seed_attempts > 1); assert(alternatives.candidate_roots > 0);
         assert(alternatives.native_replays <= 16); assert.equal(alternatives.validation_gate_passed, false);
         assert.deepEqual(alternatives.witnesses, []);
+    } finally { battle.destroy(); }
+});
+
+test('time slices reach alternate build histories before the unchanged total deadline', async () => {
+    const battle = createHybridFixture();
+    try {
+        const failure = control(battle);
+        failure.history.observations.at(-1).request.side.pokemon[0].condition = '999/999';
+        const original = structuredClone(failure);
+        const settings = {mechanics: true, condition_chance: true, candidate_pool: true,
+            native_budget: true, max_nodes: 8192, max_elapsed_ms: 1000, seeds: 4};
+        let ticks = 0;
+        const unsliced = await fitJointTransition(failure, null, settings, () => true, () => ticks++);
+        ticks = 0;
+        const sliced = await fitJointTransition(failure, null, {...settings, candidate_time_slices: true},
+            () => true, () => ticks++);
+        assert.equal(unsliced.candidate_roots, 0);
+        assert(sliced.candidate_roots > 1); assert(sliced.candidate_distinct_roots > 1);
+        assert(sliced.candidate_time_yields > 1); assert(sliced.candidate_attempts.length > 1);
+        assert(sliced.candidate_attempts[0].time_allowance_ms <= 250);
+        assert(sliced.candidate_attempts.every(attempt => attempt.time_allowance_ms > 0));
+        assert.equal(sliced.validation_gate_passed, false); assert.deepEqual(sliced.witnesses, []);
+        assert(sliced.native_replays <= settings.max_nodes);
+        assert.deepEqual(failure, original);
+        const expired = await fitJointTransition(failure, null, {...settings, candidate_time_slices: true},
+            () => false);
+        assert.equal(expired.native_replays, 0); assert.deepEqual(expired.witnesses, []);
     } finally { battle.destroy(); }
 });
 

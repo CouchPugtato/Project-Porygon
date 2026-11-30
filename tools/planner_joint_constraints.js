@@ -239,16 +239,17 @@ function jointSettings(options = {}) {
     const settings = {max_nodes: 2048, max_elapsed_ms: 5000, seeds: 16, particles: 1,
         max_boundaries: 8, max_attempts: 3, max_total_ms: 10000, persistent: false, mechanics: false,
         move_completion: false, condition_chance: false, build_history: false, candidate_pool: false,
-        native_budget: false, seed: [351, 1, 2, 3], ...options};
+        native_budget: false, candidate_time_slices: false, seed: [351, 1, 2, 3], ...options};
     if (Object.keys(settings).some(key => !['max_nodes', 'max_elapsed_ms', 'seeds', 'particles', 'seed',
         'max_boundaries', 'max_attempts', 'max_total_ms', 'persistent', 'mechanics', 'move_completion', 'condition_chance', 'build_history',
-        'candidate_pool', 'native_budget'].includes(key)) ||
+        'candidate_pool', 'native_budget', 'candidate_time_slices'].includes(key)) ||
             typeof settings.persistent !== 'boolean' || typeof settings.mechanics !== 'boolean' ||
             typeof settings.move_completion !== 'boolean' || settings.move_completion && !settings.persistent ||
             typeof settings.condition_chance !== 'boolean' ||
             typeof settings.build_history !== 'boolean' || settings.build_history && !settings.condition_chance ||
             typeof settings.candidate_pool !== 'boolean' || settings.candidate_pool && (!settings.condition_chance || !settings.mechanics) ||
             typeof settings.native_budget !== 'boolean' ||
+            typeof settings.candidate_time_slices !== 'boolean' || settings.candidate_time_slices && !settings.candidate_pool ||
             !Number.isInteger(settings.max_nodes) || settings.max_nodes < 1 || settings.max_nodes > 8192 ||
             !Number.isInteger(settings.max_elapsed_ms) || settings.max_elapsed_ms < 1 || settings.max_elapsed_ms > 60000 ||
             !Number.isInteger(settings.seeds) || settings.seeds < 1 || settings.seeds > 64 ||
@@ -262,7 +263,8 @@ function jointSettings(options = {}) {
     return settings;
 }
 
-async function fitJointTransition(failure, gate, options = {}, externallyAvailable = () => true) {
+async function fitJointTransition(failure, gate, options = {}, externallyAvailable = () => true,
+    clock = () => performance.now()) {
     const settings = jointSettings(options);
     const trace = failure.simulation_trace, before = failure.history.observations[0];
     const {observations, own_choices: ownChoices} = failure.history;
@@ -307,7 +309,7 @@ async function fitJointTransition(failure, gate, options = {}, externallyAvailab
     if (completed.supported) original = completed.proposals[0];
     else if (completed.reason !== 'no_new_move_completion_required')
         return {supported: false, reason: completed.reason};
-    const started = performance.now(), rng = new PRNG(settings.seed.join(','));
+    const started = clock(), rng = new PRNG(settings.seed.join(','));
     const report = {supported: true, settings, variables, proposals: 0, startup_matches: 0,
         native_replays: 0, seed_attempts: 0, best_loss: null, exact_transition_matches: 0,
         independently_verified: false, validation_gate_passed: false, witness: null, witnesses: [],
@@ -333,13 +335,29 @@ async function fitJointTransition(failure, gate, options = {}, externallyAvailab
     report.build_history_matches = 0;
     report.candidate_history_reuses = 0;
     report.candidate_roots = 0;
+    report.candidate_time_yields = 0;
+    report.candidate_attempts = [];
+    const visitedRoots = new Set();
     const pool = settings.candidate_pool ? new CandidatePool() : null;
     const historyNodeLimit = Math.min(512, Math.floor(settings.max_nodes / 4));
     const originalKey = JSON.stringify(original);
     let attemptStart = 0, attemptLimit = settings.max_nodes;
+    let attemptDeadline = started + settings.max_elapsed_ms, attemptRecord = null;
     const work = () => settings.native_budget ? report.native_replays : report.proposals;
-    const globallyAvailable = () => externallyAvailable() && work() < settings.max_nodes && performance.now() - started < settings.max_elapsed_ms;
-    const available = () => globallyAvailable() && (!pool || work() - attemptStart < attemptLimit);
+    const globallyAvailable = () => externallyAvailable() && work() < settings.max_nodes && clock() - started < settings.max_elapsed_ms;
+    const available = () => globallyAvailable() && (!pool || work() - attemptStart < attemptLimit) &&
+        (!settings.candidate_time_slices || clock() < attemptDeadline);
+    const finishAttempt = () => {
+        if (!attemptRecord) return;
+        const finished = clock();
+        const yielded = settings.candidate_time_slices && finished >= attemptDeadline && globallyAvailable();
+        if (yielded) ++report.candidate_time_yields;
+        report.candidate_attempts.push({...attemptRecord, native_replays: report.native_replays - attemptRecord.native_start,
+            elapsed_ms: finished - attemptRecord.started,
+            time_slice_exhausted: settings.candidate_time_slices && finished >= attemptDeadline,
+            yielded_to_remaining_budget: yielded});
+        attemptRecord = null;
+    };
     async function evaluate(sets, seed, conditioningBudget = null, parent = null) {
         if (!available()) return null;
         if (report.proposals % 16 === 0) await (gate?.waitForCapacity?.() ?? gate?.waitForLaunch?.());
@@ -480,7 +498,9 @@ async function fitJointTransition(failure, gate, options = {}, externallyAvailab
             let verified;
             position = opening.position;
             for (const [i, step] of steps.entries()) {
-                if (settings.native_budget && !available()) return candidate;
+                // complete matches verified against the remaining total budget
+                // a candidate slice cannot discard an otherwise affordable proof
+                if ((settings.native_budget || settings.candidate_time_slices) && !globallyAvailable()) return candidate;
                 ++report.native_replays;
                 verified = replayStep(position, step);
                 if (!isDeepStrictEqual(verified.observations[before.side], observations[i + 1]))
@@ -507,11 +527,21 @@ async function fitJointTransition(failure, gate, options = {}, externallyAvailab
     };
     const roots = () => pool ? pool.entries : beam;
     for (let attempt = 0; attempt < settings.seeds && globallyAvailable() && !complete(); ++attempt) {
+        finishAttempt();
+        const attemptStarted = clock();
+        // unused time carried forward within the unchanged total deadline
+        // later candidates reserved a share even when native work is slow
+        const remainingTime = Math.max(0, started + settings.max_elapsed_ms - attemptStarted);
+        const timeAllowance = settings.candidate_time_slices ? remainingTime / (settings.seeds - attempt) : remainingTime;
+        attemptDeadline = attemptStarted + timeAllowance;
         attemptStart = work();
         attemptLimit = Math.max(1, Math.floor((settings.max_nodes - attemptStart) / (settings.seeds - attempt)));
         ++report.seed_attempts;
         const root = pool && attempt ? pool.entries[(attempt - 1) % pool.entries.length] : best;
-        if (root && pool) ++report.candidate_roots;
+        if (root && pool) { ++report.candidate_roots; visitedRoots.add(root.key); }
+        if (pool) attemptRecord = {attempt: attempt + 1, started: attemptStarted,
+            native_start: report.native_replays, time_allowance_ms: timeAllowance,
+            root_key: root?.key || null, matching_prefix: root?.matched_boundaries || 0};
         let seed = trace.seed;
         if (attempt) seed = pool && root ? root.seed : nextSeed(rng);
         let current = await evaluate(root?.sets || original, seed, null, root);
@@ -666,7 +696,9 @@ async function fitJointTransition(failure, gate, options = {}, externallyAvailab
             }
         }
     }
-    report.elapsed_seconds = (performance.now() - started) / 1000;
+    finishAttempt();
+    report.candidate_distinct_roots = visitedRoots.size;
+    report.elapsed_seconds = (clock() - started) / 1000;
     report.budget_exhausted = !globallyAvailable();
     if (pool) report.candidate_pool = {entries: pool.entries.length, bytes: pool.bytes,
         max_entries: 4, max_bytes: 512 * 1024,

@@ -87,7 +87,8 @@ class PersistentRecovery {
             roll_diagnostics: [], investment_constraints: [], move_nodes: 0, move_completions: [],
             history_nodes: 0, history_backtracks: 0, fit_native_replays: 0,
             fit_budget_unit: this.settings.native_budget ? 'native_replays' : 'proposal_work',
-            candidate_history_reuses: 0, candidate_roots: 0, candidate_pool_peak_entries: 0, candidate_pool_peak_bytes: 0};
+            candidate_history_reuses: 0, candidate_roots: 0, candidate_time_yields: 0,
+            candidate_root_diversity_peak: 0, candidate_pool_peak_entries: 0, candidate_pool_peak_bytes: 0};
         const available = () => externallyAvailable() && performance.now() - started < Math.min(remaining, this.settings.max_elapsed_ms);
         if (this.settings.move_completion) {
             const moveStarted = performance.now();
@@ -161,6 +162,9 @@ class PersistentRecovery {
                 report.fit_native_replays += fitted.native_replays || 0;
                 report.candidate_history_reuses += fitted.candidate_history_reuses || 0;
                 report.candidate_roots += fitted.candidate_roots || 0;
+                report.candidate_time_yields += fitted.candidate_time_yields || 0;
+                report.candidate_root_diversity_peak = Math.max(report.candidate_root_diversity_peak,
+                    fitted.candidate_distinct_roots || 0);
                 report.candidate_pool_peak_entries = Math.max(report.candidate_pool_peak_entries, fitted.candidate_pool?.entries || 0);
                 report.candidate_pool_peak_bytes = Math.max(report.candidate_pool_peak_bytes, fitted.candidate_pool?.bytes || 0);
                 report.roll_diagnostics.push(...(fitted.roll_diagnostics || []));

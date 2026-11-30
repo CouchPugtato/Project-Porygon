@@ -67,6 +67,7 @@ async function auditGame(index, settings, gate) {
             seed: [settings.seed & 65535, index + 1, 93, 94], persistent: true, mechanics: true, move_completion: true, condition_chance: true,
             build_history: settings.build_history === true,
             candidate_pool: settings.candidate_pool === true, native_budget: settings.native_budget === true,
+            candidate_time_slices: settings.candidate_time_slices === true,
             max_boundaries: 128, max_nodes: 8192, max_elapsed_ms: 5000, max_total_ms: 30000,
             max_attempts: 8, seeds: 4, particles: 1}) : null;
         recovery?.remember(models.observation_only);
@@ -116,6 +117,8 @@ async function auditGame(index, settings, gate) {
                             reasons: recovered.reasons, best_fit: recovered.best_fit || null,
                             fit_native_replays: recovered.fit_native_replays, fit_budget_unit: recovered.fit_budget_unit,
                             candidate_history_reuses: recovered.candidate_history_reuses, candidate_roots: recovered.candidate_roots,
+                            candidate_time_yields: recovered.candidate_time_yields,
+                            candidate_root_diversity_peak: recovered.candidate_root_diversity_peak,
                             candidate_pool_peak_entries: recovered.candidate_pool_peak_entries,
                             candidate_pool_peak_bytes: recovered.candidate_pool_peak_bytes,
                             search_attempted: recovered.search_attempted, search_attempts: recovered.search_attempts,
@@ -187,7 +190,7 @@ async function main(argv) {
     for (let index = 0; index < argv.length; index += 2) {
         if (!['--run-name', '--games', '--seed', '--max-boundaries', '--repair-ms', '--repair-nodes', '--mode',
             '--max-game-seconds', '--observation-recovery', '--control-repair-ms', '--control-repair-nodes', '--particles', '--update-ms',
-            '--build-history', '--candidate-pool', '--native-budget'].includes(argv[index]) || !argv[index + 1])
+            '--build-history', '--candidate-pool', '--native-budget', '--candidate-time-slices'].includes(argv[index]) || !argv[index + 1])
             throw new Error('expected bounded lifetime audit options');
         args[argv[index]] = argv[index + 1];
     }
@@ -200,7 +203,8 @@ async function main(argv) {
         particles: Number(args['--particles'] || 1),
         update_ms: Number(args['--update-ms'] || 250),
         observation_recovery: args['--observation-recovery'] === '1', build_history: args['--build-history'] === '1',
-        candidate_pool: args['--candidate-pool'] === '1', native_budget: args['--native-budget'] === '1'};
+        candidate_pool: args['--candidate-pool'] === '1', native_budget: args['--native-budget'] === '1',
+        candidate_time_slices: args['--candidate-time-slices'] === '1'};
     if (!Number.isInteger(settings.games) || settings.games < 1 || settings.games > 200 ||
             !Number.isInteger(settings.seed) || settings.seed < 1 || settings.seed > 2147480000 ||
             !Number.isInteger(settings.max_boundaries) || settings.max_boundaries < 1 || settings.max_boundaries > 128 ||
@@ -215,6 +219,8 @@ async function main(argv) {
             args['--build-history'] !== undefined && !['0', '1'].includes(args['--build-history']) ||
             args['--candidate-pool'] !== undefined && !['0', '1'].includes(args['--candidate-pool']) ||
             args['--native-budget'] !== undefined && !['0', '1'].includes(args['--native-budget']) ||
+            args['--candidate-time-slices'] !== undefined && !['0', '1'].includes(args['--candidate-time-slices']) ||
+            settings.candidate_time_slices && !settings.candidate_pool ||
             args['--observation-recovery'] !== undefined && !['0', '1'].includes(args['--observation-recovery']))
         throw new Error('bounded lifetime audit settings required');
     const sources = ['tools/belief_lifetime_audit.js', 'tools/planner_beliefs.js', 'tools/belief_state.js',
