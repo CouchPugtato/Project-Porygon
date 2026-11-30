@@ -24,7 +24,7 @@ const SOURCES = ['hybrid_benchmark.js', 'hybrid_agent.js', 'hybrid_planner.js', 
     'position_simulator.js', 'replacement_actions.js', 'counterfactual_rollout.js', 'tactical_teacher_smoke.js',
     'tactical_teacher_benchmark.js', 'target_context.js', 'planner_joint_constraints.js', 'hypothesis_legality.js',
     'planner_analysis.js', 'hybrid_records.js', 'planner_persistence.js', 'belief_coverage_audit.js', 'planner_mechanics.js',
-    'planner_move_completion.js', 'planner_chance.js', 'planner_history.js'];
+    'planner_move_completion.js', 'planner_chance.js', 'planner_history.js', 'planner_candidates.js'];
 
 function validateBenchmark(config) {
     if (config.opponents?.includes('confirmed') && !config.target_sidecar)
@@ -105,14 +105,21 @@ function compareProfiles(games, config) {
         const subset = games.filter(game => game.profile === profile.name);
         const decisions = subset.reduce((sum, game) => sum + (game.hybrid_coverage?.decisions || 0), 0);
         const searched = subset.reduce((sum, game) => sum + (game.hybrid_coverage?.searched || 0), 0);
+        const fallbacks = subset.reduce((sum, game) => sum + (game.hybrid_coverage?.fallbacks || 0), 0);
+        const supported = subset.reduce((sum, game) => sum + (game.hybrid_coverage?.search_completed || 0), 0);
+        const searchSeconds = subset.reduce((sum, game) => sum + (game.hybrid_coverage?.search_seconds || 0), 0);
         const seconds = subset.reduce((sum, game) => sum + game.elapsed_seconds, 0);
         const results = summarize(subset, config.opponents);
         for (const result of Object.values(results)) {
-            // side swapped games share teams so pooled game wilson intervals are not used
+            // pooled game wilson intervals omitted for shared side swapped teams
             result.confidence_95 = null;
             result.uncertainty_unit = 'matched_team_block';
         }
-        return [profile.name, {results, decisions, searched,
+        return [profile.name, {results, decisions, searched, fallbacks, supported_searches: supported,
+            fallback_rate: decisions ? fallbacks / decisions : null,
+            supported_search_rate: decisions ? supported / decisions : null,
+            seconds_per_decision: decisions ? seconds / decisions : null,
+            search_seconds: searchSeconds, search_seconds_per_decision: decisions ? searchSeconds / decisions : null,
             search_rate: decisions ? searched / decisions : null, elapsed_seconds: seconds,
             note: 'matched teams across profiles and sides are dependent observations not independent evidence'}];
     }));
@@ -207,8 +214,8 @@ async function reuseBaseline(saved, identity, jobs, sourceName, sourceDirectory,
             reused_from: {run_name: sourceName, record_hash: completed[i].record_hash}};
         game.record_hash = recordHash(game); games.push(game);
     }
-    // successful guarded games remain historical results under their original source identity
-    // only unchanged native baseline play is carried into the fixed policy run
+    // historical guarded results bound to their original source identity
+    // unchanged native baseline play carried into the fixed policy run
     return {identity, status: 'running', games, training_eligible: false, strength_claim: false,
         resumed_from: {run_name: sourceName, source_identity: saved.identity, changed_sources: changed,
             reused_baseline_games: count, guarded_games_not_reused: completed.length - count,
@@ -244,22 +251,11 @@ async function main(argv) {
     await fs.mkdir(directory, {recursive: true});
     const lock = await acquireRunLock(directory), filename = path.join(directory, 'benchmark.json');
     try {
-        const identity = {config, smoke, executable: await hashFile(path.join(ROOT, 'build-fresh/showdown_client.exe')),
-            checkpoint: await hashFile(path.resolve(ROOT, config.checkpoint)), sources: {}};
-        identity.candidate_checkpoint = await hashFile(path.resolve(ROOT, config.candidate_checkpoint || config.checkpoint));
-        if (config.target_sidecar) {
-            const sidecar = path.resolve(ROOT, config.target_sidecar), metadataPath = `${sidecar}.meta.json`;
-            const reportPath = path.join(path.dirname(sidecar), 'context_export.json');
-            const metadata = JSON.parse(await fs.readFile(metadataPath, 'utf8'));
-            const fitReport = JSON.parse(await fs.readFile(reportPath, 'utf8'));
-            identity.target_sidecar = {sha256: await hashFile(sidecar), metadata_sha256: await hashFile(metadataPath),
-                fit_report_sha256: await hashFile(reportPath)};
-            if (!contextFitEligible(metadata, fitReport) || metadata.parent_sha256 !== identity.candidate_checkpoint ||
-                    metadata.sidecar_sha256 !== identity.target_sidecar.sha256 ||
-                    metadata.fit_report_sha256 !== identity.target_sidecar.fit_report_sha256)
-                throw new Error('confirmed fallback provenance or evaluation eligibility changed');
-        }
-        for (const source of SOURCES) identity.sources[source] = await hashFile(path.join(__dirname, source));
+        const identity = {config, smoke, ...await baselineIdentity(config), sources: {}};
+        const loadedSources = Object.keys(require.cache).filter(file => file.startsWith(__dirname + path.sep))
+            .map(file => path.relative(__dirname, file));
+        for (const source of new Set([...SOURCES, ...loadedSources]))
+            identity.sources[source] = await hashFile(path.join(__dirname, source));
         // environment set generation isolated from observation only planner inputs
         const sim = require('../external/pokemon-showdown/dist/sim');
         sim.Teams.getGenerator(config.format);
@@ -308,9 +304,28 @@ async function main(argv) {
     } finally { await lock.release(); }
 }
 
+async function baselineIdentity(config) {
+    const identity = {executable: await hashFile(path.join(ROOT, 'build-fresh/showdown_client.exe')),
+        checkpoint: await hashFile(path.resolve(ROOT, config.checkpoint)),
+        candidate_checkpoint: await hashFile(path.resolve(ROOT, config.candidate_checkpoint || config.checkpoint))};
+    if (config.target_sidecar) {
+        const sidecar = path.resolve(ROOT, config.target_sidecar), metadataPath = `${sidecar}.meta.json`;
+        const reportPath = path.join(path.dirname(sidecar), 'context_export.json');
+        const metadata = JSON.parse(await fs.readFile(metadataPath, 'utf8'));
+        const fitReport = JSON.parse(await fs.readFile(reportPath, 'utf8'));
+        identity.target_sidecar = {sha256: await hashFile(sidecar), metadata_sha256: await hashFile(metadataPath),
+            fit_report_sha256: await hashFile(reportPath)};
+        if (!contextFitEligible(metadata, fitReport) || metadata.parent_sha256 !== identity.candidate_checkpoint ||
+                metadata.sidecar_sha256 !== identity.target_sidecar.sha256 ||
+                metadata.fit_report_sha256 !== identity.target_sidecar.fit_report_sha256)
+            throw new Error('confirmed fallback provenance or evaluation eligibility changed');
+    }
+    return identity;
+}
+
 if (require.main === module) main(process.argv.slice(2)).catch(error => {
     console.error(`[hybrid-benchmark] ${error.stack || error.message}`); process.exitCode = 1;
 });
 
 module.exports = {validateBenchmark, schedule, runLiveGame, compareProfiles, computeComparison, recordHash,
-    validateLiveResume, benchmarkAgents, assessBenchmark, reuseBaseline};
+    validateLiveResume, benchmarkAgents, assessBenchmark, reuseBaseline, baselineIdentity};

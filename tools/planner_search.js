@@ -25,10 +25,11 @@ function plannerSettings(options) {
     return settings;
 }
 
-async function searchBeliefWorlds(view, worlds, options, gate, referenceCommand = null) {
+async function searchBeliefWorlds(view, worlds, options, gate, referenceCommand = null,
+    suppliedCommands = null, clock = () => performance.now()) {
     const settings = plannerSettings(options);
     if (!Array.isArray(worlds) || worlds.length > 4) throw new Error('at most four belief worlds required');
-    const started = performance.now(), rng = new PRNG(settings.seed.join(','));
+    const started = clock(), rng = new PRNG(settings.seed.join(','));
     const result = {supported: false, selected_command: null, selected_score: null, candidates: [], nodes: 0,
         budget_exhausted: false, comparison_complete: false, settings, decision_phase: view.phase,
         objective: 'uniform_world_mean_of_worst_response_chance_mean',
@@ -37,13 +38,22 @@ async function searchBeliefWorlds(view, worlds, options, gate, referenceCommand 
         capacity_wait_ms: 0, budget_stage: null};
     result.fixture_worlds = worlds.some(position => position.origin === 'fixture');
     const finish = reason => ({...result, reason, fallback_required: !result.supported,
-        elapsed_seconds: (performance.now() - started) / 1000});
+        elapsed_seconds: (clock() - started) / 1000});
     if (view.ended || view.request?.wait)
         return {...finish(view.ended ? 'battle_ended' : 'waiting'), fallback_required: false};
     if (!worlds.length) return finish('no_consistent_worlds');
-    const exhausted = () => result.nodes >= settings.max_nodes || performance.now() - started >= settings.max_elapsed_ms;
+    const exhausted = () => result.nodes >= settings.max_nodes || clock() - started >= settings.max_elapsed_ms;
     const randomness = () => ({mode: 'sample', seed: nextSeed(rng)});
-    const commands = selectCommands(view, settings.candidates, rng);
+    let commands;
+    if (suppliedCommands === null) commands = selectCommands(view, settings.candidates, rng);
+    else {
+        const legal = new Set(decisionActions(view).turns.map(turn => turn.command));
+        if (!Array.isArray(suppliedCommands) || !suppliedCommands.length || suppliedCommands.length > settings.candidates ||
+                new Set(suppliedCommands).size !== suppliedCommands.length || suppliedCommands.some(command => !legal.has(command)))
+            throw new Error('supplied diagnostic candidates must be distinct legal observation generated commands');
+        commands = [...suppliedCommands];
+    }
+    result.candidate_source = suppliedCommands === null ? 'automatic' : 'supplied_diagnostic_pool';
     if (referenceCommand !== null) {
         if (!decisionActions(view).turns.some(turn => turn.command === referenceCommand))
             return finish('reference_command_outside_supported_actions');
@@ -76,6 +86,7 @@ async function searchBeliefWorlds(view, worlds, options, gate, referenceCommand 
         } finally { battle.destroy(); }
     });
     result.distinct_active_worlds = new Set(prepared.map(world => world.active_identity)).size;
+    result.response_commands = prepared.map(world => [...world.responses]);
     async function transition(position, choices, seed) {
         const key = JSON.stringify([position.state_json, choices, seed]);
         if (cache.has(key)) { ++result.cache_hits; return cache.get(key); }

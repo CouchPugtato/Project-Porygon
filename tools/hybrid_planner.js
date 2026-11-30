@@ -23,7 +23,8 @@ class HybridPlanner {
         this.stats = {decisions: 0, searched: 0, fallbacks: 0, waiting: 0, terminal: 0, reasons: {}, nodes: 0,
             belief_rejections: {}, search_failures: {}, reconstruction_attempts: 0, reconstructed_particles: 0,
             reconstruction_nodes: 0, reconstruction_seconds: 0, searches_from_joint_reconstruction: 0,
-            search_completed: 0, interventions: 0, guard_rejections: {}, latest_verified_turn: 0,
+            search_completed: 0, search_seconds: 0, search_nodes: 0,
+            interventions: 0, shadow_recommendations: 0, guard_rejections: {}, latest_verified_turn: 0,
             belief_chance_model: this.beliefs.settings.condition_chance || this.reconstruction?.condition_chance ?
                 'independent_legal_events' : 'native_seed_samples', conditioned_boundaries: 0,
             reconstruction_results: [], unsupported_evidence: {}, belief_losses: [], belief_loss_count: 0};
@@ -94,8 +95,8 @@ class HybridPlanner {
                 mismatch: fitted.best_mismatch || null,
                 differences: fitted.best_projection_differences?.slice(0, 4) || []});
             if (fitted.validation_gate_passed) {
-                // only independently replayed complete projections enter the exact belief pool
-                // later boundaries still pass the normal full history validation path
+                // exact belief pool limited to independently replayed complete projections
+                // full history validation retained at later boundaries
                 belief = this.adopt(fitted.witnesses, belief, fitted.proposals, fitted.elapsed_seconds);
             }
         }
@@ -122,7 +123,11 @@ class HybridPlanner {
             }
         }
         this.stats.nodes += belief.nodes + (search?.nodes || 0);
+        this.stats.search_nodes += search?.nodes || 0;
+        this.stats.search_seconds += search?.elapsed_seconds || 0;
         const analysis = analyzeDecision(view, search, reference, this.intervention);
+        if (analysis.reason === 'shadow_only' && analysis.recommendation === 'sampled_robust_gain')
+            ++this.stats.shadow_recommendations;
         if (search?.supported) ++this.stats.search_completed;
         if (analysis.intervention) {
             ++this.stats.searched;

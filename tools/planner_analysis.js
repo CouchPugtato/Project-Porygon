@@ -2,9 +2,10 @@
 
 function interventionSettings(options = {}) {
     const settings = {enabled: true, min_worlds: 2, min_chance_samples: 2, min_mean_gain: 0.1,
-        min_worst_gain: 0, require_complete: true, ...options};
+        min_worst_gain: 0, require_complete: true, allow_override: true, ...options};
     if (Object.keys(settings).some(key => !['enabled', 'min_worlds', 'min_chance_samples', 'min_mean_gain',
-        'min_worst_gain', 'require_complete'].includes(key)) || typeof settings.enabled !== 'boolean' ||
+        'min_worst_gain', 'require_complete', 'allow_override'].includes(key)) || typeof settings.enabled !== 'boolean' ||
+            typeof settings.allow_override !== 'boolean' ||
             typeof settings.require_complete !== 'boolean' || !Number.isInteger(settings.min_worlds) ||
             settings.min_worlds < 1 || settings.min_worlds > 4 || !Number.isInteger(settings.min_chance_samples) ||
             settings.min_chance_samples < 1 || settings.min_chance_samples > 8 ||
@@ -51,14 +52,17 @@ function analyzeDecision(view, search, referenceCommand, options = {}) {
         gains.mean < settings.min_mean_gain ? 'mean_gain_too_small' :
         gains.worst < settings.min_worst_gain ? 'sampled_outcome_disagreement' : 'sampled_robust_gain';
     if (!settings.enabled && search?.supported && selected?.command !== referenceCommand) reason = 'unguarded_experiment';
+    const recommendation = reason;
+    if (!settings.allow_override) reason = 'shadow_only';
     const approved = ['sampled_robust_gain', 'unguarded_experiment'].includes(reason);
     return {version: 1, turn: view.turn, phase: view.phase, reference_command: referenceCommand,
         proposed_command: search?.selected_command || null,
         selected_command: approved ? search.selected_command : referenceCommand,
-        intervention: approved, reason, guard: settings, paired_gain: gains,
+        intervention: approved, reason, recommendation, guard: settings, paired_gain: gains,
         distinct_active_worlds: search?.distinct_active_worlds || 0,
+        sampled_response_commands: search?.response_commands || [],
         candidates: rows.map(row => ({command: row.command, status: row.status, heuristic_score: row.score,
-            world_scores: row.worlds, gain_over_reference: pairedGains(row, reference)})),
+            world_scores: row.worlds, response_mean_scores: row.payoffs || [], gain_over_reference: pairedGains(row, reference)})),
         units: 'heuristic_position_value_not_win_probability', calibrated: false,
         assumptions: ['Only exactly observation consistent hypothetical worlds are searched.',
             'Worlds are not a calibrated posterior and may omit important possibilities.',

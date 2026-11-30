@@ -26,6 +26,15 @@ test('guard accepts a complete sampled robust gain and labels it as heuristic ra
     assert(renderAnalysis(record).includes('not_win_probability'));
 });
 
+test('shadow mode records a robust recommendation while always keeping the baseline command', () => {
+    const search = comparison();
+    const result = analyzeDecision(VIEW, search, REFERENCE, {allow_override: false});
+    assert.equal(result.intervention, false); assert.equal(result.selected_command, REFERENCE);
+    assert.equal(result.reason, 'shadow_only'); assert.equal(result.recommendation, 'sampled_robust_gain');
+    const unguarded = analyzeDecision(VIEW, search, REFERENCE, {allow_override: false, enabled: false});
+    assert.equal(unguarded.intervention, false); assert.equal(unguarded.selected_command, REFERENCE);
+});
+
 test('guard refuses adverse worlds poor coverage incomplete work and tiny gains', () => {
     for (const [change, reason] of [
         [search => { search.candidates[1].samples[1][0][0] = -0.1; }, 'sampled_outcome_disagreement'],

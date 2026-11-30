@@ -9,8 +9,14 @@ function renderAnalysis(record) {
     const lines = [`turn ${record.turn} ${record.phase}`, `chosen: ${record.selected_command}`,
         `baseline: ${record.reference_command}`, `reason: ${record.reason}`,
         `distinct active hypotheses: ${record.distinct_active_worlds}`, `units: ${record.units}`];
-    for (const row of record.candidates) lines.push(`${row.command} | ${row.status} | score ${value(row.heuristic_score)}` +
-        ` | mean gain ${value(row.gain_over_reference?.mean)} | worst sampled gain ${value(row.gain_over_reference?.worst)}`);
+    for (const row of record.candidates) {
+        lines.push(`${row.command} | ${row.status} | score ${value(row.heuristic_score)}` +
+            ` | mean gain ${value(row.gain_over_reference?.mean)} | worst sampled gain ${value(row.gain_over_reference?.worst)}`);
+        if (![record.proposed_command, record.reference_command].includes(row.command)) continue;
+        for (const [world, replies] of (record.sampled_response_commands || []).entries())
+            for (const [response, command] of replies.entries())
+                lines.push(`  hypothesis ${world + 1} reply ${command ?? 'none'} | score ${value(row.response_mean_scores?.[world]?.[response])}`);
+    }
     if (record.budget) lines.push(`search: ${record.budget.nodes} nodes in ${value(record.budget.elapsed_seconds)}s`);
     lines.push(...record.assumptions.map(assumption => `assumption: ${assumption}`));
     return lines.join('\n');
