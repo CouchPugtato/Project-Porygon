@@ -343,6 +343,17 @@ test('sustained cpu pressure still pauses and names cpu as the cause despite low
     assert.equal(clock.logs.length, 1); assert.match(clock.logs[0], /reason=cpu memory=10\.0%\/65% cpu=100\.0%\/65%/);
 });
 
+test('a cooperative diagnostic deadline releases a resource wait without granting capacity', async () => {
+    const clock = resourceClock([{idle: 0, total: 0}, {idle: 0, total: 2000}, {idle: 0, total: 4000}]);
+    let active = true;
+    const sleep = clock.dependencies.sleep;
+    clock.dependencies.sleep = async milliseconds => { await sleep(milliseconds); active = false; };
+    const bounded = createResourceGate(RESOURCE_LIMITS, clock.dependencies);
+    const result = await bounded.waitForCapacity(() => active);
+    assert.equal(result, false); assert.deepEqual(clock.sleeps, [2000]);
+    assert.equal(await bounded.waitForCapacity(() => false), false);
+});
+
 test('memory pressure blocks immediately before cpu warmup without raising either limit', async () => {
     const clock = resourceClock([{idle: 0, total: 0}, {idle: 1900, total: 2000}], [80, 20]);
     await createResourceGate(RESOURCE_LIMITS, clock.dependencies).waitForCapacity();

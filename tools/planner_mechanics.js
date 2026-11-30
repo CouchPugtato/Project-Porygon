@@ -94,6 +94,25 @@ function redirectAlternatives(sets, facts, before, actual, expected) {
     return proposals;
 }
 
+function itemConflictAlternatives(sets, facts, before, actual, expected) {
+    let index = before.log.length;
+    while (index < expected.log.length && actual.log[index] === expected.log[index]) ++index;
+    const parts = actual.log[index]?.split('|');
+    if (!parts) return [];
+    const source = parts.find(part => part.startsWith('[from] item: '));
+    if (!source || !/^p[12][ab]: /.test(parts[2] || '')) return [];
+    const key = parts[2].replace(/^(p[12])[ab]: /, '$1: ');
+    const known = facts.opponent.pokemon.find(mon => mon.key === key);
+    const entry = sets.find(mon => mon.key === key);
+    if (!known || known.item || !entry || !Dex.items.get(entry.set.item).id ||
+            Dex.items.get(entry.set.item).id !== Dex.items.get(source.slice('[from] item: '.length)).id) return [];
+    // removal of an unobserved item as a proposal rather than a recovered fact
+    // unchanged stats and moves with the full history still required to match
+    const proposal = structuredClone(sets);
+    proposal.find(mon => mon.key === key).set.item = '';
+    return [proposal];
+}
+
 function mechanicalAlternatives(sets, facts, variables, speedFirst) {
     const proposals = [];
     const add = (entry, field, value) => {
@@ -127,4 +146,4 @@ function investmentRanges(candidates, variables) {
     });
 }
 
-module.exports = {rollReplay, diagnoseRolls, redirectAlternatives, mechanicalAlternatives, investmentRanges};
+module.exports = {rollReplay, diagnoseRolls, redirectAlternatives, itemConflictAlternatives, mechanicalAlternatives, investmentRanges};

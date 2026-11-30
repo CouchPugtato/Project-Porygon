@@ -1462,13 +1462,14 @@ function createResourceGate(options, dependencies = {}) {
     let nextLaunchAt = 0;
     let lastPauseLogAt = -Infinity;
 
-    async function wait(staggerLaunch) {
+    async function wait(staggerLaunch, available = () => true) {
         const previous = queue;
         let release;
         queue = new Promise(resolve => { release = resolve; });
         await previous;
         try {
             while (true) {
+                if (!available()) return false;
                 const measuredAt = now();
                 const memoryPercent = readMemory();
                 // full sampling windows despite frequent checks from active searches
@@ -1506,7 +1507,7 @@ function createResourceGate(options, dependencies = {}) {
             }
         } finally { release(); }
     }
-    return {waitForLaunch: () => wait(true), waitForCapacity: () => wait(false)};
+    return {waitForLaunch: () => wait(true), waitForCapacity: available => wait(false, available)};
 }
 
 function limitUtf8(text, maximumBytes) {

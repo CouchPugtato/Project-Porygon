@@ -22,6 +22,8 @@ test('experimental build history search requires an explicit conditional replay 
     assert.throws(() => jointSettings({native_budget: 1}), /bounded joint/);
     assert.equal(jointSettings().candidate_time_slices, false);
     assert.throws(() => jointSettings({candidate_time_slices: true}), /bounded joint/);
+    assert.equal(jointSettings().causal_items, false);
+    assert.throws(() => jointSettings({causal_items: true}), /bounded joint/);
 });
 
 test('history search targets earlier conflicts hidden durations capped healing and pending replacements', () => {

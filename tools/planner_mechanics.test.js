@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createHybridFixture} = require('./fixtures/hybrid_cycle');
 const {capturePosition, advancePosition} = require('./position_simulator');
-const {rollReplay, diagnoseRolls, redirectAlternatives, mechanicalAlternatives, investmentRanges} = require('./planner_mechanics');
+const {rollReplay, diagnoseRolls, redirectAlternatives, itemConflictAlternatives, mechanicalAlternatives, investmentRanges} = require('./planner_mechanics');
 const {fitJointTransition} = require('./planner_joint_constraints');
 const {observeBeliefs} = require('./belief_state');
 const {playerObservation} = require('./position_simulator');
@@ -13,6 +13,25 @@ const SEED = [378, 1, 2, 3];
 const choices = {p1: 'move 1 1, move 2', p2: 'move 3, move 3'};
 const budget = () => ({available: () => true, consume() {}});
 const loss = (actual, expected) => Number(JSON.stringify(actual) !== JSON.stringify(expected));
+
+test('item conflict proposals preserve revealed items friendly state and unrelated build parameters', () => {
+    const sets = [{key: 'p2: Clefable', set: {species: 'Clefable', item: 'Toxic Orb',
+        ability: 'Cute Charm', nature: 'Bold', moves: ['moonblast'], evs: {hp: 252}}}];
+    const facts = {opponent: {pokemon: [{key: 'p2: Clefable', item: null}]}};
+    const before = {log: ['|turn|1']}, actual = {log: [...before.log,
+        '|-status|p2a: Clefable|tox|[from] item: Toxic Orb']}, expected = {log: [...before.log, '|upkeep']};
+    const original = structuredClone(sets);
+    assert.deepEqual(itemConflictAlternatives(sets, facts, before, actual, expected),
+        [[{...sets[0], set: {...sets[0].set, item: ''}}]]);
+    assert.deepEqual(sets, original);
+    const revealed = structuredClone(facts); revealed.opponent.pokemon[0].item = {current: 'toxicorb'};
+    assert.deepEqual(itemConflictAlternatives(sets, revealed, before, actual, expected), []);
+    assert.deepEqual(itemConflictAlternatives(sets, facts, before, expected, expected), []);
+    const friendly = {log: [...before.log, '|-status|p1a: Clefable|tox|[from] item: Toxic Orb']};
+    assert.deepEqual(itemConflictAlternatives(sets, facts, before, friendly, expected), []);
+    const unrelated = {log: [...before.log, '|-status|p2a: Clefable|brn|[from] item: Flame Orb']};
+    assert.deepEqual(itemConflictAlternatives(sets, facts, before, unrelated, expected), []);
+});
 
 test('redirect proposals preserve revealed abilities and ignore missing targets or unrelated events', () => {
     const battle = createHybridFixture();
