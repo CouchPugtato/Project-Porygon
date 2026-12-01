@@ -61,6 +61,7 @@ function analyzeDecision(view, search, referenceCommand, options = {}) {
         intervention: approved, reason, recommendation, guard: settings, paired_gain: gains,
         distinct_active_worlds: search?.distinct_active_worlds || 0,
         sampled_response_commands: search?.response_commands || [],
+        sampled_response_coverage: search?.response_coverage || [],
         candidates: rows.map(row => ({command: row.command, status: row.status, heuristic_score: row.score,
             world_scores: row.worlds, response_mean_scores: row.payoffs || [], gain_over_reference: pairedGains(row, reference)})),
         units: 'heuristic_position_value_not_win_probability', calibrated: false,

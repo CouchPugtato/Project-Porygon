@@ -115,7 +115,12 @@ test('decision resume pins sources baseline split schedule and completed record 
 });
 
 test('the live bridge can apply a verified fixture recommendation and shadow mode keeps the original action', async () => {
-    const first = createHybridFixture(), second = createHybridFixture({changeTeams: teams => { teams[1][0].evs = {hp: 124, spd: 124}; }});
+    const controlled = variant => createHybridFixture({changeTeams: teams => {
+        // isolate the bridge recommendation from enemy attack ordering
+        teams[1][0].moves = ['amnesia']; teams[1][1].moves = ['irondefense'];
+        if (variant) teams[1][0].evs = {hp: 124, spd: 124};
+    }});
+    const first = controlled(false), second = controlled(true);
     try {
         const view = playerObservation(first, 'p1'), positions = [first, second].map(battle => capturePosition(battle, 'fixture'));
         const harmful = 'move 1 -2, move 2';
@@ -136,7 +141,7 @@ test('the live bridge can apply a verified fixture recommendation and shadow mod
             assert.equal(action.training_eligible, false);
             if (allow) { assert.notEqual(action.command, harmful); assert.equal(action.action, -1); }
             else { assert.equal(action.command, harmful); assert.equal(wrapper.planner.stats.shadow_recommendations, 1); }
-            const next = advancePosition(positions[0], {p1: action.command, p2: 'move 3, move 3'}, {mode: 'sample', seed: SEED});
+            const next = advancePosition(positions[0], {p1: action.command, p2: 'move 1, move 1'}, {mode: 'sample', seed: SEED});
             assert(next.turn > view.turn || next.phase === 'switch');
         }
     } finally { first.destroy(); second.destroy(); }

@@ -73,9 +73,12 @@ test('native search reserves a root row for the reference and preserves paired s
 });
 
 test('native paired search can justify replacing an obviously harmful reference across distinct worlds', async () => {
-    const first = createHybridFixture(), second = createHybridFixture({changeTeams: teams => {
-        teams[1][0].evs = {hp: 124, spd: 124};
+    const controlled = variant => createHybridFixture({changeTeams: teams => {
+        // isolate friendly damage from sampled enemy attack ordering
+        teams[1][0].moves = ['amnesia']; teams[1][1].moves = ['irondefense'];
+        if (variant) teams[1][0].evs = {hp: 124, spd: 124};
     }});
+    const first = controlled(false), second = controlled(true);
     try {
         const harmful = 'move 1 -2, move 2', view = playerObservation(first, 'p1');
         assert.deepEqual(view, playerObservation(second, 'p1'));
@@ -85,5 +88,22 @@ test('native paired search can justify replacing an obviously harmful reference 
         const analysis = analyzeDecision(view, result, harmful);
         assert(analysis.intervention, analysis.reason); assert(analysis.paired_gain.worst > 0);
         assert.notEqual(analysis.selected_command, harmful); assert.equal(analysis.strength_claim, false);
+    } finally { first.destroy(); second.destroy(); }
+});
+
+test('threatening replies retain the guard veto when a sampled replacement loses value', async () => {
+    const first = createHybridFixture(), second = createHybridFixture({changeTeams: teams => {
+        teams[1][0].evs = {hp: 124, spd: 124};
+    }});
+    try {
+        const view = playerObservation(first, 'p1'), harmful = 'move 1 -2, move 2';
+        const result = await searchBeliefWorlds(view, [capturePosition(first, 'fixture'), capturePosition(second, 'fixture')],
+            {seed: [371, 1, 2, 3], candidates: 4, responses: 1, chance_samples: 2,
+                continuation_choices: 1, max_nodes: 64, max_elapsed_ms: 2000}, null, harmful);
+        const analysis = analyzeDecision(view, result, harmful);
+        assert.equal(analysis.intervention, false);
+        assert.equal(analysis.reason, 'sampled_outcome_disagreement');
+        assert(analysis.paired_gain.worst < 0);
+        assert.deepEqual(analysis.sampled_response_coverage, result.response_coverage);
     } finally { first.destroy(); second.destroy(); }
 });

@@ -5,6 +5,7 @@ const {isDeepStrictEqual} = require('node:util');
 const {PRNG} = require('../external/pokemon-showdown/dist/sim/prng');
 const {restorePosition, playerObservation, pendingSides, advancePosition} = require('./position_simulator');
 const {selectCommands, decisionActions, UnsupportedPlannerRequest} = require('./planner_actions');
+const {rankResponses} = require('./planner_responses');
 const {nextSeed, choiceFailure} = require('./planner_beliefs');
 const {evaluatePosition} = require('./planner_value');
 const {solveBeliefGame} = require('./planner_matrix');
@@ -74,6 +75,8 @@ async function searchBeliefWorlds(view, worlds, options, gate, referenceCommand 
             if (!isDeepStrictEqual(playerObservation(battle, view.side), view))
                 throw new Error('planner worlds must match the supplied observation');
             const opponentView = playerObservation(battle, other);
+            const replies = pendingSides(battle).includes(other) ?
+                rankResponses(opponentView, settings.responses, rng) : {commands: [null], coverage: null};
             return {position, baseline: evaluatePosition(battle, view.side, settings.evaluator),
                 active_identity: JSON.stringify(battle.getSide(other).active.map(mon => mon &&
                     ({species: mon.species.id, level: mon.level, stats: mon.storedStats, item: mon.item,
@@ -81,12 +84,12 @@ async function searchBeliefWorlds(view, worlds, options, gate, referenceCommand 
                         moves: mon.moveSlots.map(slot => ({id: slot.id, pp: slot.pp, disabled: slot.disabled}))
                             .sort((a, b) => a.id.localeCompare(b.id)),
                         hp: mon.hp, maxhp: mon.maxhp, status: mon.status, boosts: mon.boosts}))),
-                responses: pendingSides(battle).includes(other) ?
-                    selectCommands(opponentView, settings.responses, rng) : [null]};
+                responses: replies.commands, response_coverage: replies.coverage};
         } finally { battle.destroy(); }
     });
     result.distinct_active_worlds = new Set(prepared.map(world => world.active_identity)).size;
     result.response_commands = prepared.map(world => [...world.responses]);
+    result.response_coverage = prepared.map(world => world.response_coverage);
     async function transition(position, choices, seed) {
         const key = JSON.stringify([position.state_json, choices, seed]);
         if (cache.has(key)) { ++result.cache_hits; return cache.get(key); }
@@ -131,8 +134,8 @@ async function searchBeliefWorlds(view, worlds, options, gate, referenceCommand 
             const pending = pendingSides(battle);
             own = pending.includes(view.side) ? selectCommands(playerObservation(battle, view.side),
                 settings.continuation_choices, new PRNG(seed.join(','))) : [null];
-            opposing = pending.includes(other) ? selectCommands(playerObservation(battle, other),
-                settings.continuation_choices, new PRNG(seed.join(','))) : [null];
+            opposing = pending.includes(other) ? rankResponses(playerObservation(battle, other),
+                settings.continuation_choices, new PRNG(seed.join(','))).commands : [null];
         } catch (error) {
             if (error instanceof UnsupportedPlannerRequest) return null;
             throw error;
