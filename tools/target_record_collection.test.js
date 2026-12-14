@@ -33,8 +33,8 @@ function terminal(battle_id) {
     return {type: 'episode_complete', battle_id, training_eligible: false, behavior_policy: policy,
         target_decisions: 1, likelihood_replay: {accepted_supported: 1, accepted_unsupported: 0}};
 }
-function battle(index) {
-    const battle_id = `tactical-random-${config.seed}-${index}`;
+function battle(index, opponent = 'random') {
+    const battle_id = `tactical-${opponent === 'self' ? 'sampled' : 'random'}-${config.seed}-${index}`;
     const inputs = [{type: 'battle_start', battle_id}, {type: 'request', battle_id, request_id: 1, payload: {}},
         {type: 'decision_accepted', battle_id, request_id: 1, action: 8, action2: 23, command: action.command},
         {type: 'terminal', battle_id, result: 'win', reward: 1}, {type: 'battle_end', battle_id}];
@@ -42,6 +42,7 @@ function battle(index) {
     const body = {format: 'porygon-live-bundle-battle-v1', training_eligible: false, manifest_sha256: bundle.sha256,
         game: {index, status: 'completed', teacher_side: index % 2 ? 'b' : 'a', bundle_inference_seed: 31701,
             result: {result: 'win', reward: 1}, choice_rejections: []}, artifact};
+    if (opponent === 'self') body.game.selfplay_bundle_sha256 = bundle.sha256;
     return {...body, content_sha256: hash(body)};
 }
 async function directory(t) {
@@ -56,6 +57,17 @@ test('live smoke remains capped at six serial games with an explicit bundle pin'
     validateConfig(config);
     for (const change of [{games: 100}, {manifest_sha256: ''}, {battle_timeout_seconds: 3600}, {extra: true}])
         assert.throws(() => validateConfig({...config, ...change}), /smoke/);
+});
+
+test('self play records bind the opponent bundle and cannot resume as random games', async () => {
+    const self = {...config, opponent: 'self'};
+    validateConfig(self);
+    const saved = battle(0, 'self');
+    await verifyGame(saved, bundle, self, 0, replay);
+    await assert.rejects(verifyGame(saved, bundle, config, 0, replay), /mismatch/);
+    const {content_sha256, ...body} = structuredClone(saved);
+    body.game.selfplay_bundle_sha256 = 'wrong';
+    await assert.rejects(verifyGame({...body, content_sha256: hash(body)}, bundle, self, 0, replay), /mismatch/);
 });
 
 test('a delayed launch after battle timeout is killed and staging is cleaned after child close', async () => {

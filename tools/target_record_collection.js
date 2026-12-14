@@ -34,8 +34,8 @@ class BundleRecordingAgent extends AgentProcess {
     async launch() {
         const {child, cleanup} = await this.launchBundle(this.bundle, true);
         const closed = new Promise(resolve => child.once('close', resolve));
-        // The shared bridge reports native errors through nextMessage. Spawn
-        // failures need the same path instead of an unhandled child error.
+        // the shared bridge reports native errors through nextmessage spawn
+        // failures need the same path instead of an unhandled child error
         child.once('error', error => super.pushMessage({type: 'error', message: error.message}));
         child.stdin.on('error', error => {
             if (error.code !== 'EPIPE') super.pushMessage({type: 'error', message: error.message});
@@ -83,13 +83,15 @@ class BundleRecordingAgent extends AgentProcess {
 
 function validateConfig(config) {
     const keys = ['run_name', 'manifest', 'manifest_sha256', 'games', 'seed', 'format', 'battle_timeout_seconds'];
+    if (config && Object.hasOwn(config, 'opponent')) keys.push('opponent');
     if (!config || Object.keys(config).length !== keys.length || keys.some(key => !Object.hasOwn(config, key)) ||
             typeof config.run_name !== 'string' || !/^[A-Za-z0-9_-]+$/.test(config.run_name) ||
             typeof config.manifest !== 'string' || !/^[a-f0-9]{64}$/.test(config.manifest_sha256) ||
             !Number.isInteger(config.games) || config.games < 1 || config.games > 6 ||
             !Number.isInteger(config.seed) || config.seed < 1 || config.seed > 2147483000 ||
             config.format !== 'gen9randomdoublesbattle' || !Number.isInteger(config.battle_timeout_seconds) ||
-            config.battle_timeout_seconds < 30 || config.battle_timeout_seconds > 180)
+            config.battle_timeout_seconds < 30 || config.battle_timeout_seconds > 180 ||
+            config.opponent !== undefined && !['random', 'self'].includes(config.opponent))
         throw new Error('live record smoke requires 1-6 serial random-doubles games and a pinned bundle');
 }
 
@@ -98,18 +100,24 @@ async function playRecordedGame(bundle, config, index) {
     let agent;
     const game = await playGame(sim, {seed: config.seed, format: config.format,
         battle_timeout_seconds: config.battle_timeout_seconds, tactical_teacher: false}, index,
-    {opponent: 'random', agentFactory: (_config, _seeds, side) => {
+    {opponent: config.opponent === 'self' ? 'sampled' : 'random', agentFactory: (_config, _seeds, side) => {
         agent = new BundleRecordingAgent(bundle);
-        return side === 0 ? [agent, null] : [null, agent];
+        let other = null;
+        if (config.opponent === 'self') {
+            const manifest = {...bundle.manifest, inference_seed: (bundle.manifest.inference_seed + index + 100003) % 2147483647};
+            other = new BundleRecordingAgent({...bundle, manifest, sha256: hash(manifest)});
+        }
+        return side === 0 ? [agent, other] : [other, agent];
     }});
     if (game.status !== 'completed') {
         const error = new Error([game.error, game.cleanup_error].filter(Boolean).join('\n'));
         error.capture = {game, inputs: agent?.inputs || [], outputs: agent?.outputs || []};
         throw error;
     }
-    // playGame's ordinary inference seed is not used by a pinned bundle.
-    // Record the actual native seed, rather than mislabelling that schedule.
+    // playgame s ordinary inference seed is not used by a pinned bundle
+    // record the actual native seed rather than mislabelling that schedule
     game.bundle_inference_seed = bundle.manifest.inference_seed;
+    if (config.opponent === 'self') game.selfplay_bundle_sha256 = bundle.sha256;
     game.seeds.inference[index % 2] = bundle.manifest.inference_seed;
     const artifact = buildArtifact(bundle, agent.inputs, agent.outputs);
     const body = {format: FORMAT, training_eligible: false, manifest_sha256: bundle.sha256, game, artifact};
@@ -123,15 +131,16 @@ async function verifyGame(saved, bundle, config, index, replay = replayArtifact)
     if (content_sha256 !== hash(body) || saved.format !== FORMAT || saved.training_eligible !== false || saved.manifest_sha256 !== bundle.sha256 ||
             game?.status !== 'completed' || game.index !== index || game.teacher_side !== (index % 2 ? 'b' : 'a') ||
             game.bundle_inference_seed !== bundle.manifest.inference_seed || !Array.isArray(game.choice_rejections) ||
-            saved.artifact?.battle_id !== `tactical-random-${config.seed}-${index}` ||
+            saved.artifact?.battle_id !== `tactical-${config.opponent === 'self' ? 'sampled' : 'random'}-${config.seed}-${index}` ||
+            config.opponent === 'self' && game.selfplay_bundle_sha256 !== bundle.sha256 ||
             !['win', 'loss', 'draw'].includes(game.result?.result) || terminal?.result !== game.result.result ||
             terminal?.reward !== game.result.reward)
         throw new Error('saved live battle identity/outcome mismatch');
     return replay(saved.artifact, bundle);
 }
 
-// The battle file is the only commit point. Summary loss after a crash is
-// recoverable by scanning these files; unfinished simulator state is not.
+// the battle file is the only commit point summary loss after a crash is
+// recoverable by scanning these files unfinished simulator state is not
 async function collectGames(config, bundle, identity, directory, {play = playRecordedGame, replay = replayArtifact,
     gate = createResourceGate(RESOURCE_LIMITS)} = {}) {
     validateConfig(config);

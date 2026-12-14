@@ -4,9 +4,32 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const {benchmarkAgents, assessBenchmark, validateBenchmark, compareProfiles, reuseBaseline,
-    schedule, recordHash, validateLiveResume} = require('./hybrid_benchmark');
+    schedule, recordHash, validateLiveResume, computeComparison, parseRuntimeBudget, battleFitsBudget} = require('./hybrid_benchmark');
 
 const CONFIG = require('../config/experimental/hybrid_guarded_benchmark.json');
+
+test('benchmark work budgets reserve time for a whole battle and reject runs beyond two hours', () => {
+    assert.equal(parseRuntimeBudget(undefined), null);
+    assert.equal(parseRuntimeBudget('7200'), 7200);
+    for (const seconds of ['0', '7201', 'Infinity', '1.5']) assert.throws(() => parseRuntimeBudget(seconds), /runtime budget/);
+    assert(battleFitsBudget(60, 100, 30));
+    assert(!battleFitsBudget(70, 100, 30));
+    assert(battleFitsBudget(10000, null, 180));
+});
+
+test('independent confirmation can use wider paired intervals without changing scores or blocks', () => {
+    const games = [];
+    for (let block = 0; block < 32; ++block) for (const side of [0, 1]) for (const profile of ['baseline', 'candidate'])
+        games.push({profile, opponent: 'random', index: 2 * block + side, status: 'completed', choice_rejections: [],
+            result: {result: (profile === 'baseline' ? block % 3 === 0 : block % 2 === 0) ? 'win' : 'loss'}});
+    const screen = computeComparison(games, 'baseline', 'candidate').random;
+    const confirmation = computeComparison(games, 'baseline', 'candidate', 2.241402727604947).random;
+    assert.equal(screen.mean_score_delta, confirmation.mean_score_delta);
+    assert.equal(confirmation.matched_team_blocks, 32);
+    assert(confirmation.exploratory_cluster_interval.low < screen.exploratory_cluster_interval.low);
+    assert(confirmation.exploratory_cluster_interval.high > screen.exploratory_cluster_interval.high);
+    assert.throws(() => computeComparison(games, 'baseline', 'candidate', NaN), /multiplier/);
+});
 
 test('confirmed opponent uses the same checkpoint sidecar and inference restrictions on both sides', () => {
     for (const side of [0, 1]) {

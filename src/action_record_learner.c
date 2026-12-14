@@ -61,7 +61,9 @@ int action_record_learn(const GruModel* reference, const GruModel* behavior, Gru
 ) {
     if (!options || !progress || !rows || !count || count > 128 || !optimizer || !*optimizer ||
         gru_action_head_optimizer_model(*optimizer) != actor || !options->minibatch || options->minibatch > 8 ||
-        !options->max_updates || options->max_updates > 8 || !options->invocation_updates || options->invocation_updates > 8 ||
+        !options->max_updates || options->max_updates > (options->extended_batch ? 16 : 8) ||
+        !options->invocation_updates || options->invocation_updates > 8 ||
+        (options->extended_batch && (options->extended_batch != 1 || options->objective != ACTION_PPO_FROZEN_VALUE)) ||
         !isfinite(options->learning_rate) || options->learning_rate <= 0 || options->learning_rate > .0001f ||
         !isfinite(options->max_abs_log_ratio) || options->max_abs_log_ratio <= 0 || options->max_abs_log_ratio > .05f ||
         (options->objective != ACTION_RETURN_DIAGNOSTIC && options->objective != ACTION_PPO_FROZEN_VALUE) ||

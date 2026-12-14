@@ -235,7 +235,7 @@ static int test_ppo_baseline_and_clipping(void) {
         float hidden[8] = {0};
         ActionLearningRecord row = {0}; row.hidden = hidden; memset(row.legal, 1, 28);
         factorized_action_choice_from_flat_actions(&row.choice, 0, 15);
-        row.behavior_log_probability = record_log(behavior, &row); // Draw return is zero.
+        row.behavior_log_probability = record_log(behavior, &row); // draw return fixed at zero
         ActionLearningOptions options = {1, 1, 1, .0001f, .05f, ACTION_PPO_FROZEN_VALUE, .01f};
         ActionLearningProgress progress = {0};
         ok &= action_record_learn(behavior, behavior, actor, &optimizer, &row, 1, &options, &progress);
@@ -246,9 +246,9 @@ static int test_ppo_baseline_and_clipping(void) {
             "Frozen value baseline, not reward sign alone, determines PPO direction and remains unchanged");
         gru_action_head_optimizer_free(optimizer); gru_model_destroy(actor); gru_model_destroy(behavior);
     }
-    // With a fresh ratio-one first update, the next identical record hits the
-    // plateau. Compare to an explicit zero-gradient update: Adam momentum may
-    // still move weights, so unchanged parameters would be the wrong assertion.
+    // with a fresh ratio one first update the next identical record hits the
+    // plateau compare to an explicit zero gradient update adam momentum may
+    // still move weights so unchanged parameters would be the wrong assertion
     for (int mode = 0; ok && mode < 3; ++mode) {
         GruModel* actor = copy_model(original);
         GruActionHeadOptimizer* optimizer = gru_action_head_optimizer_create(actor);
@@ -290,7 +290,33 @@ static int test_ppo_baseline_and_clipping(void) {
     return ok;
 }
 
+static int test_extended_batch_limit(void) {
+    GruModel* behavior = gru_model_create(4, 8, OBS_NUM_ACTIONS);
+    if (!behavior) return 0;
+    GruModel* actor = copy_model(behavior);
+    GruActionHeadOptimizer* optimizer = gru_action_head_optimizer_create(actor);
+    ActionLearningRecord rows[16] = {{0}};
+    float hidden[8] = {0};
+    for (size_t i = 0; i < 16; ++i) {
+        rows[i].hidden = hidden; memset(rows[i].legal, 1, 28);
+        factorized_action_choice_from_flat_actions(&rows[i].choice, 0, 15);
+        rows[i].terminal_return = 1;
+        rows[i].behavior_log_probability = record_log(behavior, rows + i);
+    }
+    ActionLearningOptions options = {1, 16, 8, .00001f, .05f, ACTION_PPO_FROZEN_VALUE, .2f, 0};
+    ActionLearningProgress progress = {0};
+    int ok = actor && optimizer && !action_record_learn(behavior, behavior, actor, &optimizer, rows, 16, &options, &progress);
+    options.extended_batch = 1;
+    ok &= action_record_learn(behavior, behavior, actor, &optimizer, rows, 16, &options, &progress) &&
+        progress.updates == 8 && progress.cursor == 8 && !progress.guard_stopped;
+    ok &= action_record_learn(behavior, behavior, actor, &optimizer, rows, 16, &options, &progress) &&
+        progress.updates == 16 && progress.cursor == 16 && !progress.guard_stopped &&
+        record_log(actor, rows) > rows[0].behavior_log_probability && !gru_model_action_head_compatibility_reason(behavior, actor);
+    gru_action_head_optimizer_free(optimizer); gru_model_destroy(actor); gru_model_destroy(behavior);
+    return check(ok, "extended batches require explicit scope and preserve frozen regions across two invocations");
+}
+
 int test_action_record_learner(void) {
     return test_ppo_surrogate() && test_action_record_learner_mode(0) &&
-        test_action_record_learner_mode(1) && test_ppo_baseline_and_clipping();
+        test_action_record_learner_mode(1) && test_ppo_baseline_and_clipping() && test_extended_batch_limit();
 }

@@ -57,6 +57,30 @@ function requestChoiceBattle(team) {
     return battle;
 }
 
+test('an uncertain disabled move can be rejected before its updated request reveals the restriction', () => {
+    const {Battle} = require('../external/pokemon-showdown/dist/sim');
+    const {isValid} = require('./tactical_teacher_benchmark');
+    const battle = new Battle({formatid: 'gen9doublescustomgame', seed: [1, 2, 3, 4],
+        p1: {name: 'Observer', team: [{species: 'Magikarp', moves: ['splash']},
+            {species: 'Talonflame', moves: ['protect', 'tailwind']}]},
+        p2: {name: 'Discloser', team: [{species: 'Mew', moves: ['imprison', 'protect']},
+            {species: 'Magikarp', moves: ['splash']}]}});
+    try {
+        battle.makeChoices('team 12', 'team 12');
+        battle.makeChoices('move 1, move 2', 'move 1, move 1');
+        const before = structuredClone(battle.p1.activeRequest);
+        assert.equal(before.active[1].maybeDisabled, true);
+        assert.equal(before.active[1].moves[0].disabled, false);
+        assert.equal(battle.p1.choose('move 1, move 1'), false);
+        assert.match(battle.p1.choice.error, /Protect is disabled/);
+        assert.equal(battle.p1.activeRequest.active[1].moves[0].disabled, true);
+        assert.equal(battle.p1.choose('move 1, move 2'), true);
+        assert.equal(isValid({status: 'completed', result: {result: 'win'},
+            choice_rejections: [{player: 'RandomPolicy', message: 'Protect is disabled'}]}), false);
+        assert.equal(before.active[1].moves[0].disabled, false);
+    } finally { battle.destroy(); }
+});
+
 test('Showdown distinguishes a hidden trap from a legal uncertain switch', () => {
     const {Battle} = require('../external/pokemon-showdown/dist/sim');
     const {trapDisclosureSlots} = require('./counterfactual_rollout');

@@ -5,8 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Internal Node-to-native pack, not a replacement for bundle/JSON replay
- * verification. uint32/float32 fields are little-endian on this native ABI. */
+// internal node to native pack not a replacement for bundle json replay
+// verification uint32 float32 fields are little endian on this native abi
 int action_record_learner_cli(int argc, char** argv) {
     if (argc != 8) { fputs("action-record diagnostic expects batch/reference/behavior/actor/optimizer/output-prefix\n", stderr); return 1; }
     FILE* file = fopen(argv[2], "rb");
@@ -16,10 +16,10 @@ int action_record_learner_cli(int argc, char** argv) {
     GruActionHeadOptimizer* optimizer = NULL;
     ActionLearningRecord* rows = NULL;
     float* hidden = NULL;
-    int ok = file && fread(magic, 1, 9, file) == 9 && (!memcmp(magic, "PGACTREC1", 9) || !memcmp(magic, "PGACTREC2", 9)) &&
+    int ok = file && fread(magic, 1, 9, file) == 9 && (!memcmp(magic, "PGACTREC1", 9) || !memcmp(magic, "PGACTREC2", 9) || !memcmp(magic, "PGACTREC3", 9)) &&
         fread(header, sizeof(uint32_t), 10, file) == 10 && header[0] == 0x01020304 &&
         header[1] > 0 && header[1] <= 4096 && header[2] > 0 && header[2] <= 128;
-    if (ok && !memcmp(magic, "PGACTREC2", 9)) ok = fread(header + 10, sizeof(uint32_t), 2, file) == 2 && header[10] == ACTION_PPO_FROZEN_VALUE;
+    if (ok && memcmp(magic, "PGACTREC1", 9)) ok = fread(header + 10, sizeof(uint32_t), 2, file) == 2 && header[10] == ACTION_PPO_FROZEN_VALUE;
     if (ok) ok = fread(pin, 1, 64, file) == 64;
     if (!ok) goto done;
     rows = calloc(header[2], sizeof(*rows)); hidden = malloc(header[1] * header[2] * sizeof(float));
@@ -50,6 +50,7 @@ int action_record_learner_cli(int argc, char** argv) {
     memcpy(&options.learning_rate, header + 8, sizeof(float));
     memcpy(&options.max_abs_log_ratio, header + 9, sizeof(float));
     options.objective = header[10];
+    options.extended_batch = !memcmp(magic, "PGACTREC3", 9);
     memcpy(&options.ppo_clip_epsilon, header + 11, sizeof(float));
     ActionLearningProgress progress = {header[3], header[4], 0, 0};
     ok = optimizer && action_record_learn(reference, behavior, actor, &optimizer, rows, header[2], &options, &progress);

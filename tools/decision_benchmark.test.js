@@ -8,11 +8,35 @@ const {createHybridFixture} = require('./fixtures/hybrid_cycle');
 const {capturePosition, playerObservation} = require('./position_simulator');
 const {publicSearch, fixedSearch, scoreCommand, evaluateCase, summarizeDecisions, assessDecisions,
     validateDecisionConfig, validateProgress} = require('./decision_benchmark');
-const {validateBenchmark, schedule} = require('./hybrid_benchmark');
+const {validateBenchmark, schedule, candidateIdentity, baselineIdentity} = require('./hybrid_benchmark');
 const {HybridAgent} = require('./hybrid_agent');
 const {advancePosition} = require('./position_simulator');
 const CONFIG = require('../config/experimental/decision_benchmark.json');
 const SEED = [431, 1, 2, 3];
+
+test('decision provenance pins the actual candidate without requiring an unused opponent', async () => {
+    const hashes = [], config = {checkpoint: 'missing-parent.chk', candidate_checkpoint: 'candidate.chk'};
+    const hash = async filename => {
+        hashes.push(filename);
+        if (filename.endsWith('missing-parent.chk')) throw new Error('missing parent');
+        return filename;
+    };
+    const identity = await candidateIdentity(config, hash);
+    assert.equal(hashes.length, 2);
+    assert(identity.candidate_checkpoint.endsWith('candidate.chk'));
+    assert(!Object.hasOwn(identity, 'checkpoint'));
+    await assert.rejects(baselineIdentity(config, hash), /missing parent/);
+    assert.equal((await baselineIdentity({...config, opponents: ['random', 'confirmed']}, hash)).checkpoint, null);
+    await assert.rejects(candidateIdentity({checkpoint: 'missing-parent.chk'}, hash), /missing parent/);
+});
+
+test('learned action bundles stay separate from hybrid search profiles and require exact pins', () => {
+    const config = structuredClone(require('../config/experimental/hybrid_decision_pilot.json'));
+    config.profiles[1] = {name: 'updated', baseline: false, bundle: {path: 'pilot.json', sha256: 'a'.repeat(64)}};
+    validateBenchmark(config);
+    assert.throws(() => validateBenchmark({...config, profiles: [{...config.profiles[1], search: {}}]}), /separate from search/);
+    assert.throws(() => validateBenchmark({...config, profiles: [{...config.profiles[1], bundle: {path: 'pilot.json', sha256: ''}}]}), /pinned/);
+});
 
 test('decision cases freeze six tactical families in separate development and evaluation variants', () => {
     const cases = decisionCases();

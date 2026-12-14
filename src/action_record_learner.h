@@ -16,6 +16,7 @@ typedef struct {
     float learning_rate, max_abs_log_ratio;
     enum { ACTION_RETURN_DIAGNOSTIC = 0, ACTION_PPO_FROZEN_VALUE = 1 } objective;
     float ppo_clip_epsilon;
+    int extended_batch;
 } ActionLearningOptions;
 
 typedef struct {
@@ -23,8 +24,8 @@ typedef struct {
     int clipped;
 } ActionPpoSurrogate;
 
-/* Unfloored double-precision full-turn likelihoods. Gradient is with respect
- * to current log probability, holding the advantage and behavior fixed. */
+// unfloored double precision full turn likelihoods gradient is with respect
+// to current log probability holding the advantage and behavior fixed
 int action_record_ppo_surrogate(double current_log, double behavior_log, double advantage,
     double epsilon, ActionPpoSurrogate* result);
 
@@ -36,9 +37,9 @@ typedef struct {
     double ratio_min, ratio_max, mean_advantage, mean_value, surrogate_mean, clipped_fraction;
 } ActionLearningProgress;
 
-/* Frozen hidden/target conditionals must have passed complete bundle replay.
- * PPO mode uses undiscounted terminal returns minus frozen behavior values.
- * Neither mode learns values, shuffles or repeats dataset epochs. */
+// frozen hidden target conditionals must have passed complete bundle replay
+// ppo mode uses undiscounted terminal returns minus frozen behavior values
+// neither mode learns values shuffles or repeats dataset epochs
 int action_record_learn(const GruModel* reference, const GruModel* behavior, GruModel* actor,
     GruActionHeadOptimizer** optimizer, const ActionLearningRecord* records, size_t count,
     const ActionLearningOptions* options, ActionLearningProgress* progress);

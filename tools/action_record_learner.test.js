@@ -5,15 +5,40 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const {validateConfig, prepareRecords, packRecords, runDiagnostic, readGeneration} = require('./action_record_learner');
+const {validateConfig, prepareRecords, packRecords, runDiagnostic, readGeneration, selectRecordRows} = require('./action_record_learner');
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const bytesHash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+
+test('bounded interleaving covers battles and late decisions without duplicates or random state', () => {
+    const rows = [12, 3, 7].flatMap((count, battle) => Array.from({length: count}, (_, turn) =>
+        ({key: `${battle}:${turn}`, record: {battle_id: String(battle)}, turn})));
+    const before = structuredClone(rows), selected = selectRecordRows(rows, 8, 'battle_interleaved');
+    assert.deepEqual(selected.map(row => row.record.battle_id), ['0', '1', '2', '0', '1', '2', '0', '1']);
+    assert(selected.some(row => row.record.battle_id === '0' && row.turn >= 9));
+    assert.equal(new Set(selected.map(row => row.key)).size, 8);
+    assert.deepEqual(selectRecordRows(rows, 8, 'battle_interleaved'), selected);
+    assert.deepEqual(selectRecordRows(rows, 99, 'battle_interleaved').map(row => row.key).sort(), rows.map(row => row.key).sort());
+    assert.deepEqual(selectRecordRows(rows, 8), rows.slice(0, 8));
+    assert.deepEqual(rows, before);
+});
+
+test('larger batches require a separate explicit native format while legacy limits stay fixed', () => {
+    const config = {run_name: 'pilot', manifest: 'bundle', manifest_sha256: 'a'.repeat(64),
+        sources: [{path: 'records', sha256: 'b'.repeat(64)}], record_limit: 128, minibatch: 8,
+        max_updates: 16, learning_rate: .00002, max_abs_log_ratio: .05,
+        objective: 'ppo_frozen_value_v1', ppo_clip_epsilon: .2, learner_variant: 'extended_batch_v1'};
+    validateConfig(config);
+    const {learner_variant, ...legacy} = config;
+    assert.throws(() => validateConfig(legacy), /bounded/);
+    assert.throws(() => validateConfig({...config, max_updates: 17}), /bounded/);
+    assert.equal(packRecords({rows: [], hiddenDim: 8}, config, {cursor: 0, updates: 0}, 8).subarray(0, 9).toString(), 'PGACTREC3');
+});
 
 async function fixture(t) {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'porygon-action-learner-test-'));
     t.after(async () => {
-        // Every path belongs to this test-created directory, including nested
-        // staging/generation folders. Never remove a repository run directory.
+        // every path belongs to this test created directory including nested
+        // staging generation folders never remove a repository run directory
         await fs.rm(directory, {recursive: true});
     });
     const config = {run_name: 'toy', manifest: 'unused', manifest_sha256: 'a'.repeat(64), sources: [],

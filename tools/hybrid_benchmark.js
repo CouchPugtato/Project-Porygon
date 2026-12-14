@@ -16,6 +16,8 @@ const {jointSettings} = require('./planner_joint_constraints');
 const {interventionSettings} = require('./planner_analysis');
 const {detachDetails, loadDetails} = require('./hybrid_records');
 const {compareCoverage} = require('./belief_coverage_audit');
+const {loadManifest} = require('./target_bundle');
+const {BundleRecordingAgent} = require('./target_record_collection');
 
 const ROOT = path.resolve(__dirname, '..');
 const SOURCES = ['hybrid_benchmark.js', 'hybrid_agent.js', 'hybrid_planner.js', 'planner_beliefs.js',
@@ -48,6 +50,12 @@ function validateBenchmark(config) {
         throw new Error('invalid bounded balanced hybrid benchmark config');
     for (const profile of config.profiles) {
         if (!/^[a-z0-9_]+$/.test(profile.name) || typeof profile.baseline !== 'boolean') throw new Error('invalid profile');
+        if (profile.bundle) {
+            if (profile.baseline || Object.keys(profile.bundle).length !== 2 ||
+                    typeof profile.bundle.path !== 'string' || !/^[a-f0-9]{64}$/.test(profile.bundle.sha256) ||
+                    ['search', 'beliefs', 'reconstruction', 'intervention'].some(key => Object.hasOwn(profile, key)))
+                throw new Error('policy bundle profile must be pinned and separate from search');
+        }
         plannerSettings({...profile.search, seed: [1, 2, 3, 4]});
         new PlannerBeliefs({...profile.beliefs, seed: [1, 2, 3, 4]});
         if (profile.reconstruction) jointSettings(profile.reconstruction);
@@ -80,12 +88,23 @@ function benchmarkAgents(options, seeds, side, opponent, observe) {
 async function runLiveGame(sim, config, profile, job, gate) {
     await gate.waitForLaunch();
     let wrapper;
+    let policySeed = null;
+    const bundle = profile.bundle ? await loadManifest(path.resolve(ROOT, profile.bundle.path), profile.bundle.sha256) : null;
+    if (bundle && (bundle.manifest.reference.sha256 !== await hashFile(path.resolve(ROOT, config.candidate_checkpoint)) ||
+            bundle.manifest.sidecar.sha256 !== await hashFile(path.resolve(ROOT, config.target_sidecar)) ||
+            bundle.manifest.executable.sha256 !== await hashFile(path.join(ROOT, 'build-fresh/showdown_client.exe'))))
+        throw new Error('policy comparison must retain reference encoder targeting and executable');
     const started = performance.now();
     const game = await playGame(sim, {...config, tactical_teacher: false, candidate_inference_policy: 'sample'}, job.index,
         {opponent: job.opponent === 'tactical' ? 'parent' : job.opponent === 'confirmed' ? 'sampled' : job.opponent, matchedTeams: true,
             agentFactory: (options, seeds, side, opponent, observe) => {
                 const agents = benchmarkAgents(options, seeds, side, job.opponent, observe);
-                if (!profile.baseline) {
+                if (bundle) {
+                    policySeed = seeds.inference[side];
+                    const manifest = {...bundle.manifest, inference_seed: seeds.inference[side]};
+                    const seeded = {...bundle, manifest, sha256: createHash('sha256').update(JSON.stringify(manifest)).digest('hex')};
+                    agents[side] = new BundleRecordingAgent(seeded);
+                } else if (!profile.baseline) {
                     const seed = [config.seed & 65535, job.index + 1, 11, 12];
                     wrapper = new HybridAgent(agents[side], {seed, beliefs: profile.beliefs, search: profile.search,
                         reconstruction: profile.reconstruction, intervention: profile.intervention}, gate);
@@ -93,7 +112,8 @@ async function runLiveGame(sim, config, profile, job, gate) {
                 }
                 return agents;
             }});
-    return {...game, opponent: job.opponent, profile: profile.name, policy_mode: profile.baseline ? 'neural' : 'hybrid',
+    return {...game, opponent: job.opponent, profile: profile.name, policy_mode: bundle || profile.baseline ? 'neural' : 'hybrid',
+        policy_bundle: bundle ? {sha256: bundle.sha256, inference_seed: policySeed} : null,
         training_eligible: false, elapsed_seconds: (performance.now() - started) / 1000,
         hybrid_coverage: wrapper ? structuredClone(wrapper.planner.stats) : null,
         battle_analysis: wrapper ? structuredClone(wrapper.analysis) : null,
@@ -138,7 +158,7 @@ function assessBenchmark(games, config) {
         profiles[profile.name] = {interventions, baseline_comparison: comparison,
             all_scheduled_games_valid: completed && rows.every(isValid),
             status: !completed ? 'running' : !rows.every(isValid) ? 'invalid_games_require_review' :
-                !interventions ? 'no_policy_interventions' : !ample ? 'insufficient_strength_evidence' :
+                !profile.bundle && !interventions ? 'no_policy_interventions' : !ample ? 'insufficient_strength_evidence' :
                 !positive ? 'no_clear_gain_over_confirmed_baseline' : 'positive_screen_requires_fresh_confirmation',
             promotion_authorized: false, strength_claim: false};
     }
@@ -147,7 +167,9 @@ function assessBenchmark(games, config) {
         historical_confirmed_random_win_rate: 0.597, historical_original_random_win_rate: 0.439};
 }
 
-function computeComparison(games, low = 'pure_low', high = 'pure_high') {
+function computeComparison(games, low = 'pure_low', high = 'pure_high', intervalMultiplier = 1.96) {
+    if (!Number.isFinite(intervalMultiplier) || intervalMultiplier <= 0 || intervalMultiplier > 4)
+        throw new Error('invalid paired interval multiplier');
     const score = game => game.result.result === 'win' ? 1 : game.result.result === 'draw' ? 0.5 : 0;
     const comparisons = {};
     for (const opponent of new Set(games.map(game => game.opponent))) {
@@ -162,7 +184,7 @@ function computeComparison(games, low = 'pure_low', high = 'pure_high') {
         const deltas = blocks.map(pair => [0, 1].reduce((sum, side) => sum +
             (score(pair[`${high}_${side}`]) - score(pair[`${low}_${side}`])) / 2, 0));
         const mean = deltas.length ? deltas.reduce((a, b) => a + b, 0) / deltas.length : null;
-        const error = deltas.length >= 30 ? 1.96 * Math.sqrt(deltas.reduce((sum, value) =>
+        const error = deltas.length >= 30 ? intervalMultiplier * Math.sqrt(deltas.reduce((sum, value) =>
             sum + (value - mean) ** 2, 0) / (deltas.length - 1) / deltas.length) : null;
         comparisons[opponent] = {low_profile: low, high_profile: high, matched_team_blocks: blocks.length,
             mean_score_delta: mean, exploratory_cluster_interval: error === null ? null :
@@ -170,6 +192,18 @@ function computeComparison(games, low = 'pure_low', high = 'pure_high') {
             evidence: error === null ? 'insufficient_paired_blocks' : 'exploratory_not_a_promotion_rule'};
     }
     return comparisons;
+}
+
+function parseRuntimeBudget(value) {
+    if (value === undefined) return null;
+    const seconds = Number(value);
+    if (!Number.isInteger(seconds) || seconds < 1 || seconds > 7200)
+        throw new Error('benchmark runtime budget must be 1..7200 seconds');
+    return seconds;
+}
+
+function battleFitsBudget(elapsedSeconds, budgetSeconds, battleTimeoutSeconds) {
+    return budgetSeconds === null || elapsedSeconds + battleTimeoutSeconds + 5 < budgetSeconds;
 }
 
 function recordHash(game) {
@@ -226,7 +260,7 @@ async function main(argv) {
     const args = {};
     for (let i = 0; i < argv.length; i += 2) {
         if (!['--run-name', '--config', '--smoke', '--seed', '--joint-reconstruction', '--games-per-side',
-            '--reuse-baseline-from'].includes(argv[i]) || !argv[i + 1])
+            '--reuse-baseline-from', '--max-seconds'].includes(argv[i]) || !argv[i + 1])
             throw new Error('expected named argument pairs');
         args[argv[i]] = argv[i + 1];
     }
@@ -242,6 +276,7 @@ async function main(argv) {
         if (!profile.baseline) profile.reconstruction = args['--joint-reconstruction'] === '1' ?
             {max_nodes: 2048, max_elapsed_ms: 5000, seeds: 16, particles: 2} : null;
     validateBenchmark(config);
+    const runtimeBudget = parseRuntimeBudget(args['--max-seconds']);
     const smoke = args['--smoke'] === '1', jobs = schedule(config, smoke);
     if (smoke) config.battle_timeout_seconds = Math.min(30, config.battle_timeout_seconds);
     const directory = path.join(ROOT, 'matches/runs', args['--run-name']);
@@ -250,6 +285,11 @@ async function main(argv) {
         throw new Error('baseline reuse requires a different valid source run name');
     await fs.mkdir(directory, {recursive: true});
     const lock = await acquireRunLock(directory), filename = path.join(directory, 'benchmark.json');
+    const invocationStarted = performance.now();
+    const timer = runtimeBudget === null ? null : setTimeout(() => {
+        console.error('[hybrid-benchmark] runtime budget exhausted; completed game records retained for resume');
+        process.exit(2);
+    }, runtimeBudget * 1000);
     try {
         const identity = {config, smoke, ...await baselineIdentity(config), sources: {}};
         const loadedSources = Object.keys(require.cache).filter(file => file.startsWith(__dirname + path.sep))
@@ -284,6 +324,13 @@ async function main(argv) {
             maxSystemCpuPercent: config.max_system_cpu_percent, resourceCheckSeconds: config.resource_check_seconds,
             launchStaggerMilliseconds: config.launch_stagger_ms});
         for (let i = report.games.length; i < jobs.length; ++i) {
+            if (!battleFitsBudget((performance.now() - invocationStarted) / 1000, runtimeBudget, config.battle_timeout_seconds)) {
+                report.status = 'budget_stopped';
+                report.invocation_budget_seconds = runtimeBudget;
+                report.invocation_elapsed_seconds = (performance.now() - invocationStarted) / 1000;
+                await writeJsonAtomic(filename, report);
+                break;
+            }
             const job = jobs[i], profile = config.profiles.find(profile => profile.name === job.profile);
             const game = await detachDetails(await runLiveGame(sim, config, profile, job, gate), directory, i);
             game.record_hash = recordHash(game); report.games.push(game);
@@ -294,6 +341,10 @@ async function main(argv) {
             report.assessment = assessBenchmark(report.games, config);
             report.coverage_comparison = compareCoverage(report.games);
             report.status = game.status !== 'completed' ? 'failed' : report.games.length === jobs.length ? 'completed' : 'running';
+            if (runtimeBudget !== null) {
+                report.invocation_budget_seconds = runtimeBudget;
+                report.invocation_elapsed_seconds = (performance.now() - invocationStarted) / 1000;
+            }
             report.all_scheduled_games_valid = report.games.length === jobs.length && report.games.every(isValid);
             await writeJsonAtomic(filename, report);
             console.log(`[hybrid-benchmark] games=${i + 1}/${jobs.length} profile=${profile.name} ` +
@@ -301,20 +352,19 @@ async function main(argv) {
             if (report.games.at(-1).status !== 'completed') throw new Error(report.games.at(-1).error || 'live hybrid game failed');
         }
         console.log(`[hybrid-benchmark] report=${filename}`);
-    } finally { await lock.release(); }
+    } finally { clearTimeout(timer); await lock.release(); }
 }
 
-async function baselineIdentity(config) {
-    const identity = {executable: await hashFile(path.join(ROOT, 'build-fresh/showdown_client.exe')),
-        checkpoint: await hashFile(path.resolve(ROOT, config.checkpoint)),
-        candidate_checkpoint: await hashFile(path.resolve(ROOT, config.candidate_checkpoint || config.checkpoint))};
+async function candidateIdentity(config, hash = hashFile) {
+    const identity = {executable: await hash(path.join(ROOT, 'build-fresh/showdown_client.exe')),
+        candidate_checkpoint: await hash(path.resolve(ROOT, config.candidate_checkpoint || config.checkpoint))};
     if (config.target_sidecar) {
         const sidecar = path.resolve(ROOT, config.target_sidecar), metadataPath = `${sidecar}.meta.json`;
         const reportPath = path.join(path.dirname(sidecar), 'context_export.json');
         const metadata = JSON.parse(await fs.readFile(metadataPath, 'utf8'));
         const fitReport = JSON.parse(await fs.readFile(reportPath, 'utf8'));
-        identity.target_sidecar = {sha256: await hashFile(sidecar), metadata_sha256: await hashFile(metadataPath),
-            fit_report_sha256: await hashFile(reportPath)};
+        identity.target_sidecar = {sha256: await hash(sidecar), metadata_sha256: await hash(metadataPath),
+            fit_report_sha256: await hash(reportPath)};
         if (!contextFitEligible(metadata, fitReport) || metadata.parent_sha256 !== identity.candidate_checkpoint ||
                 metadata.sidecar_sha256 !== identity.target_sidecar.sha256 ||
                 metadata.fit_report_sha256 !== identity.target_sidecar.fit_report_sha256)
@@ -323,9 +373,17 @@ async function baselineIdentity(config) {
     return identity;
 }
 
+async function baselineIdentity(config, hash = hashFile) {
+    const identity = await candidateIdentity(config, hash);
+    const parentUsed = !Array.isArray(config.opponents) || config.opponents.some(opponent => ['parent', 'tactical'].includes(opponent));
+    identity.checkpoint = parentUsed ? await hash(path.resolve(ROOT, config.checkpoint)) : null;
+    return identity;
+}
+
 if (require.main === module) main(process.argv.slice(2)).catch(error => {
     console.error(`[hybrid-benchmark] ${error.stack || error.message}`); process.exitCode = 1;
 });
 
 module.exports = {validateBenchmark, schedule, runLiveGame, compareProfiles, computeComparison, recordHash,
-    validateLiveResume, benchmarkAgents, assessBenchmark, reuseBaseline, baselineIdentity};
+    validateLiveResume, benchmarkAgents, assessBenchmark, reuseBaseline, baselineIdentity, candidateIdentity,
+    parseRuntimeBudget, battleFitsBudget};

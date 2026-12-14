@@ -135,4 +135,4 @@ async function main(argv) {
 if (require.main === module) main(process.argv.slice(2)).catch(error => {
     console.error(`[position-simulator] ${error.stack || error.message}`); process.exitCode = 1;
 });
-module.exports = {loadedSetGenerators, runExperiment, publishExperiment};
+module.exports = {loadedSetGenerators, runExperiment, publishExperiment, sourceIdentity};

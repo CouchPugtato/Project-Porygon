@@ -15,7 +15,7 @@ const {analyzeDecision, interventionSettings} = require('./planner_analysis');
 const {evaluatePosition} = require('./planner_value');
 const {publishExperiment} = require('./position_simulator_experiment');
 const {writeJsonAtomic} = require('./counterfactual_rollout');
-const {benchmarkAgents, baselineIdentity} = require('./hybrid_benchmark');
+const {benchmarkAgents, candidateIdentity} = require('./hybrid_benchmark');
 
 const ROOT = path.resolve(__dirname, '..');
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -214,7 +214,7 @@ async function main(argv) {
     const limit = Number(args['--limit-cases'] || 12);
     if (!Number.isInteger(limit) || limit < 1 || limit > 12 || config.evaluation_samples < 2 || config.evaluation_samples > 16 ||
             config.evaluation_responses < 1 || config.evaluation_responses > 8) throw new Error('bounded decision benchmark required');
-    const baseline = referenceMode === 'native' ? await baselineIdentity(config) : null;
+    const baseline = referenceMode === 'native' ? await candidateIdentity(config) : null;
     const cases = decisionCases().slice(0, limit);
     // lazy simulator tables loaded before pinning resumable source identity
     require('../external/pokemon-showdown/package.json');
