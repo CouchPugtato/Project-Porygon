@@ -102,8 +102,8 @@ function targetingStats(trace, limit) {
     return {explicitly_targeted_damaging_moves: damaging, damaging_partner_targets: partner};
 }
 
-async function battle(checkpoint, contract, sequence, seed, index, training, opponent = 'random') {
-    const pair = (training ? task.training : task.evaluation)[Math.floor(index / 2) % 2];
+async function battle(checkpoint, contract, sequence, seed, index, training, opponent = 'random', schedule = null) {
+    const pair = schedule?.pair ?? (training ? task.training : task.evaluation)[Math.floor(index / 2) % 2];
     const sides = index % 2 ? [...pair].reverse() : pair;
     const trace = [];
     let decisions = 0;
@@ -124,7 +124,7 @@ async function battle(checkpoint, contract, sequence, seed, index, training, opp
     const start = performance.now();
     const game = await playGame(sim, {seed, format: task.format, tactical_teacher: false,
         battle_timeout_seconds: 60}, index, {
-        opponent, matchedTeams: true, teams: sides.map(i => sim.Teams.pack(teams[i])),
+        opponent, matchedTeams: true, teams: sides.map(i => sim.Teams.pack((schedule?.teams ?? teams)[i])),
         agentFactory: (_, seeds, side) => [0, 1].map(i => i === side ?
             new Player(checkpoint, seeds.inference[side], null, 1, false, line => trace.push(JSON.parse(line))) :
             opponent === 'random' ? null : new AgentProcess(reference, seeds.inference[i], null, 1, true)),
@@ -302,4 +302,4 @@ if (require.main === module) main(...process.argv.slice(2)).catch(error => {
     process.exitCode = 1;
 });
 
-module.exports = {battle, cycle, identity, task, verify, targetingStats};
+module.exports = {battle, cycle, identity, task, verify, targetingStats, native, read, publish, digest};
