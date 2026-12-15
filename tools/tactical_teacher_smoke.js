@@ -115,7 +115,7 @@ function createBattleAgents(config, seeds, candidateSide, opponent, recordTeache
 }
 
 async function playGame(sim, config, index, {opponent = 'parent', matchedTeams = false, recordTeacher = null,
-    agentFactory = createBattleAgents} = {}) {
+    agentFactory = createBattleAgents, teams = null} = {}) {
     const battleId = `tactical-${opponent}-${config.seed}-${index}`;
     const teacherSide = index % 2 === 0 ? 0 : 1;
     const opponentName = opponent === 'random' ? 'RandomPolicy' : opponent === 'pilot' ? 'PilotPolicy' :
@@ -145,7 +145,7 @@ async function playGame(sim, config, index, {opponent = 'parent', matchedTeams =
             await streams.omniscient.write(
                 `>start ${JSON.stringify({formatid: config.format, seed: seeds.battle})}\n` +
                 [0, 1].map(side => `>player p${side + 1} ${JSON.stringify({name: names[side],
-                    seed: seeds.players[side]})}`)
+                    seed: seeds.players[side], team: teams?.[side]})}`)
                     .join('\n'));
             const [first, second] = await results;
             const teacher = teacherSide === 0 ? first : second;

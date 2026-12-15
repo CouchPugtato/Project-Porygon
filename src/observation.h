@@ -10,10 +10,18 @@
 #define OBS_ACTIVE_SLOT_CLASSES 3
 #define OBS_POKEMON_ACTIVE_SLOT_OFFSET 2
 
+#ifdef ENTITY_TRIAL_VOCAB
+// full mechanics tables with index zero reserved for unknown
+#define OBS_NUM_SPECIES 1518
+#define OBS_NUM_MOVES 955
+#define OBS_NUM_ITEMS 584
+#define OBS_NUM_ABILITIES 321
+#else
 #define OBS_NUM_SPECIES 1025
 #define OBS_NUM_MOVES 920
 #define OBS_NUM_ITEMS 400
 #define OBS_NUM_ABILITIES 310
+#endif
 #define OBS_NUM_TYPES 19
 #define OBS_NUM_STATUS 7
 #define OBS_NUM_WEATHER 6

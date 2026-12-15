@@ -74,8 +74,8 @@ endif()
 
 add_executable(showdown_client ${SHOWDOWN_CLIENT_SOURCES})
 
-# GCC 15 can ICE while optimizing the large command dispatcher at -O3.
-# Keep the rest of the Release build at its normal optimization level.
+# lower optimization for the large command dispatcher
+# normal optimization elsewhere
 set_source_files_properties(src/main.c PROPERTIES
     COMPILE_OPTIONS "$<$<AND:$<CONFIG:Release>,$<C_COMPILER_ID:GNU>>:-O2>"
 )
@@ -161,10 +161,37 @@ if(BUILD_LEGACY_NATIVE_SHOWDOWN)
     target_link_libraries(showdown_client PRIVATE CURL::libcurl)
 endif()
 
-# Link math library when building on Unix-like systems (required for log/cos/sqrt)
+# unix math library
 if(UNIX)
     target_link_libraries(showdown_client PRIVATE m)
     target_link_libraries(showdown_legality_tests PRIVATE m)
     target_link_libraries(showdown_tactical_tests PRIVATE m)
     target_link_libraries(showdown_reconstruction_tests PRIVATE m)
 endif()
+
+add_library(entity_trial_core STATIC
+    src/state_value.c
+    src/entity_encoder.c
+    src/trial_policy.c
+    src/trial_model.c
+    src/trial_store.c
+    src/observation.c
+    src/observation_builder.c
+    src/action_mapper.c
+    src/request_parser.c
+    src/raw_battle_state.c
+    src/event_parser.c
+    src/inference_engine.c
+    src/runtime_protocol.c
+    src/target_context.c
+    src/id_tables.c
+    src/artifact_io.c
+)
+target_compile_definitions(entity_trial_core PUBLIC ENTITY_TRIAL_VOCAB)
+if(UNIX)
+    target_link_libraries(entity_trial_core PUBLIC m)
+endif()
+add_executable(entity_trial src/trial_cli.c)
+target_link_libraries(entity_trial PRIVATE entity_trial_core)
+add_executable(entity_trial_tests src/trial_tests.c)
+target_link_libraries(entity_trial_tests PRIVATE entity_trial_core)

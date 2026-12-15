@@ -1,6 +1,7 @@
 #ifndef ACTION_RECORD_LEARNER_H
 #define ACTION_RECORD_LEARNER_H
 #include "gru_model.h"
+#include "ppo_surrogate.h"
 
 typedef struct {
     const float* hidden;
@@ -18,16 +19,6 @@ typedef struct {
     float ppo_clip_epsilon;
     int extended_batch;
 } ActionLearningOptions;
-
-typedef struct {
-    double ratio, surrogate, log_probability_gradient;
-    int clipped;
-} ActionPpoSurrogate;
-
-// unfloored double precision full turn likelihoods gradient is with respect
-// to current log probability holding the advantage and behavior fixed
-int action_record_ppo_surrogate(double current_log, double behavior_log, double advantage,
-    double epsilon, ActionPpoSurrogate* result);
 
 typedef struct {
     size_t cursor, updates;
