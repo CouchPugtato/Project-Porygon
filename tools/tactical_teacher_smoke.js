@@ -5,7 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {
     AgentProcess, acquireRunLock, createResourceGate, drivePlayer,
-    limitUtf8, seedTuple, writeJsonAtomic,
+    limitUtf8, seedTuple, writeJsonAtomic, annotateChoiceDisclosure,
 } = require('./counterfactual_rollout');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -58,8 +58,22 @@ async function driveRandom(stream, seed) {
     const {RandomPlayerAI} = require('../external/pokemon-showdown/dist/sim/tools/random-player-ai');
     const choiceRejections = [];
     class RecordedRandomPlayer extends RandomPlayerAI {
+        receiveRequest(request) {
+            if (this.pendingRejection) {
+                annotateChoiceDisclosure(this.previousRequest, this.pendingRejection, request);
+                this.pendingRejection = null;
+            }
+            this.previousRequest = structuredClone(request);
+            return super.receiveRequest(request);
+        }
+        choose(command) {
+            this.previousCommand = command;
+            return super.choose(command);
+        }
         receiveError(error) {
-            choiceRejections.push({player: 'RandomPolicy', message: error.message});
+            const rejection = {player: 'RandomPolicy', command: this.previousCommand, message: error.message};
+            choiceRejections.push(rejection);
+            this.pendingRejection = rejection;
             return super.receiveError(error);
         }
     }

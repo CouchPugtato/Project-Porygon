@@ -408,11 +408,7 @@ async function drivePlayer(stream, agent, battleId, playerName, format, beforeCh
                 if (request) await agent.observeRequest?.(request);
                 if (!request || request.wait) continue;
                 if (rejectedChoice) {
-                    const slots = trapDisclosureSlots(rejectedChoice.request, rejectedChoice.rejection, request);
-                    if (slots.length) {
-                        rejectedChoice.rejection.classification = 'trap_disclosure';
-                        rejectedChoice.rejection.confirmed_trap_slots = slots;
-                    }
+                    annotateChoiceDisclosure(rejectedChoice.request, rejectedChoice.rejection, request);
                     rejectedChoice = null;
                 }
                 lastRequest = request;
@@ -923,6 +919,60 @@ function trapDisclosureSlots(previous, rejection, updated) {
         }
     }
     return slots.length && require('node:util').isDeepStrictEqual(before, after) ? slots : [];
+}
+
+function choiceDisclosure(previous, rejection, updated) {
+    // only player requests compared without consulting simulator state
+    if (!previous || !updated || JSON.stringify([previous, updated]).length > 65536) return null;
+    const message = String(rejection.message || '').replace(/^\|error\|/, '');
+    const normalized = {...rejection, message: `|error|${message}`};
+    const trapped = trapDisclosureSlots(previous, normalized, updated);
+    if (trapped.length) return {classification: 'trap_disclosure', confirmed_trap_slots: trapped};
+    const match = /^\[Unavailable choice\] Can't move: (.+)'s (.+) is disabled$/.exec(message);
+    if (!match || updated.update !== true || previous.forceSwitch || updated.forceSwitch ||
+            !Array.isArray(previous.active) || !Array.isArray(updated.active) ||
+            previous.active.length !== updated.active.length || previous.active.length > 2) return null;
+    const choices = String(rejection.command).replace(/^\/choose\s+/, '').split(',').map(c => c.trim());
+    if (choices.length !== previous.active.length) return null;
+    const before = structuredClone(previous), after = structuredClone(updated), slots = [];
+    delete before.update; delete after.update;
+    for (let slot = 0; slot < choices.length; ++slot) {
+        const choice = /^move\s+([1-4])(?:\s+-?[1-3])?(?:\s+terastallize)?$/.exec(choices[slot]);
+        const a = before.active[slot], b = after.active[slot];
+        const pokemon = before.side?.pokemon?.[slot];
+        const index = choice ? Number(choice[1]) - 1 : -1;
+        const move = a?.moves?.[index], revealed = b?.moves?.[index];
+        if (!choice || a?.maybeDisabled !== true || b?.maybeDisabled ||
+                move?.disabled !== false || revealed?.disabled !== true ||
+                move.move !== match[2] || pokemon?.active !== true || typeof pokemon.ident !== 'string' ||
+                pokemon.ident.replace(/^p[1-4]: /, '') !== match[1]) continue;
+        slots.push(slot);
+        delete a.maybeDisabled; delete b.maybeDisabled;
+        if (a.maybeLocked === true && b.maybeLocked === undefined) delete a.maybeLocked;
+        move.disabled = true;
+        if (move.disabledSource === undefined && revealed.disabledSource === '') delete revealed.disabledSource;
+    }
+    // complete request equality after removing the revealed restriction
+    return slots.length === 1 && require('node:util').isDeepStrictEqual(before, after) ?
+        {classification: 'move_availability_disclosure', confirmed_move_slots: slots} : null;
+}
+
+function annotateChoiceDisclosure(previous, rejection, updated) {
+    const classification = choiceDisclosure(previous, rejection, updated);
+    if (classification) Object.assign(rejection, classification,
+        {disclosure_evidence: {version: 1, before: structuredClone(previous), after: structuredClone(updated)}});
+}
+
+function verifiedChoiceDisclosure(rejection) {
+    const evidence = rejection?.disclosure_evidence;
+    if (evidence?.version !== 1) return false;
+    // evidence recomputed instead of trusting a classification label
+    let classification;
+    try { classification = choiceDisclosure(evidence.before, rejection, evidence.after); }
+    catch { return false; }
+    if (!classification || classification.classification !== rejection.classification) return false;
+    const key = classification.classification === 'trap_disclosure' ? 'confirmed_trap_slots' : 'confirmed_move_slots';
+    return require('node:util').isDeepStrictEqual(classification[key], rejection[key]);
 }
 
 function battleFailureReason(error) {
@@ -1774,6 +1824,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+    annotateChoiceDisclosure,
+    verifiedChoiceDisclosure,
     AgentProcess,
     adaptiveRolloutDecision,
     appendJsonLineDurably,

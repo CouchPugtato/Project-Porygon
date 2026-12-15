@@ -5,7 +5,7 @@ const path = require('node:path');
 const {performance} = require('node:perf_hooks');
 const {isDeepStrictEqual} = require('node:util');
 const {createHash} = require('node:crypto');
-const {AgentProcess, createResourceGate, acquireRunLock, writeJsonAtomic} = require('./counterfactual_rollout');
+const {AgentProcess, createResourceGate, acquireRunLock, writeJsonAtomic, verifiedChoiceDisclosure} = require('./counterfactual_rollout');
 const {createBattleAgents, playGame, hashFile} = require('./tactical_teacher_smoke');
 const {summarize, isValid} = require('./tactical_teacher_benchmark');
 const {HybridAgent} = require('./hybrid_agent');
@@ -29,6 +29,9 @@ const SOURCES = ['hybrid_benchmark.js', 'hybrid_agent.js', 'hybrid_planner.js', 
     'planner_move_completion.js', 'planner_chance.js', 'planner_history.js', 'planner_candidates.js'];
 
 function validateBenchmark(config) {
+    if (config.validity_policy !== undefined && !['strict', 'verified_disclosures_v1'].includes(config.validity_policy) ||
+            config.stop_on_invalid !== undefined && typeof config.stop_on_invalid !== 'boolean')
+        throw new Error('invalid benchmark validity policy');
     if (config.opponents?.includes('confirmed') && !config.target_sidecar)
         throw new Error('confirmed opponent requires the bound targeting sidecar');
     if (config.target_sidecar && (!config.candidate_checkpoint || config.context_target_evaluation !== true ||
@@ -129,7 +132,7 @@ function compareProfiles(games, config) {
         const supported = subset.reduce((sum, game) => sum + (game.hybrid_coverage?.search_completed || 0), 0);
         const searchSeconds = subset.reduce((sum, game) => sum + (game.hybrid_coverage?.search_seconds || 0), 0);
         const seconds = subset.reduce((sum, game) => sum + game.elapsed_seconds, 0);
-        const results = summarize(subset, config.opponents);
+        const results = summarize(subset, config.opponents, config.validity_policy);
         for (const result of Object.values(results)) {
             // pooled game wilson intervals omitted for shared side swapped teams
             result.confidence_95 = null;
@@ -146,18 +149,19 @@ function compareProfiles(games, config) {
 }
 
 function assessBenchmark(games, config) {
+    const valid = game => isValid(game, config.validity_policy);
     const baseline = config.profiles.find(profile => profile.baseline)?.name;
     const profiles = {};
     for (const profile of config.profiles.filter(profile => !profile.baseline)) {
         const rows = games.filter(game => game.profile === profile.name);
-        const comparison = baseline ? computeComparison(games, baseline, profile.name) : {};
+        const comparison = baseline ? computeComparison(games, baseline, profile.name, 1.96, config.validity_policy) : {};
         const interventions = rows.reduce((sum, game) => sum + (game.hybrid_coverage?.interventions || 0), 0);
         const completed = rows.length === config.opponents.length * config.games_per_side * 2;
         const ample = ['random', 'confirmed'].every(opponent => comparison[opponent]?.matched_team_blocks >= 250);
         const positive = ['random', 'confirmed'].every(opponent => comparison[opponent]?.exploratory_cluster_interval?.low > 0);
         profiles[profile.name] = {interventions, baseline_comparison: comparison,
-            all_scheduled_games_valid: completed && rows.every(isValid),
-            status: !completed ? 'running' : !rows.every(isValid) ? 'invalid_games_require_review' :
+            all_scheduled_games_valid: completed && rows.every(valid),
+            status: !completed ? 'running' : !rows.every(valid) ? 'invalid_games_require_review' :
                 !profile.bundle && !interventions ? 'no_policy_interventions' : !ample ? 'insufficient_strength_evidence' :
                 !positive ? 'no_clear_gain_over_confirmed_baseline' : 'positive_screen_requires_fresh_confirmation',
             promotion_authorized: false, strength_claim: false};
@@ -167,14 +171,14 @@ function assessBenchmark(games, config) {
         historical_confirmed_random_win_rate: 0.597, historical_original_random_win_rate: 0.439};
 }
 
-function computeComparison(games, low = 'pure_low', high = 'pure_high', intervalMultiplier = 1.96) {
+function computeComparison(games, low = 'pure_low', high = 'pure_high', intervalMultiplier = 1.96, validityPolicy = 'strict') {
     if (!Number.isFinite(intervalMultiplier) || intervalMultiplier <= 0 || intervalMultiplier > 4)
         throw new Error('invalid paired interval multiplier');
     const score = game => game.result.result === 'win' ? 1 : game.result.result === 'draw' ? 0.5 : 0;
     const comparisons = {};
     for (const opponent of new Set(games.map(game => game.opponent))) {
         const pairs = new Map();
-        for (const game of games.filter(game => game.opponent === opponent && [low, high].includes(game.profile) && isValid(game))) {
+        for (const game of games.filter(game => game.opponent === opponent && [low, high].includes(game.profile) && isValid(game, validityPolicy))) {
             const key = Math.floor(game.index / 2);
             if (!pairs.has(key)) pairs.set(key, {});
             pairs.get(key)[`${game.profile}_${game.index % 2}`] = game;
@@ -218,6 +222,8 @@ function validateLiveResume(saved, identity, jobs) {
         throw new Error('benchmark resume identity schedule or record integrity changed');
     if (saved.games.some(game => game.status !== 'completed'))
         throw new Error('saved failed game retained use a new run name after diagnosing it');
+    if (identity.config?.stop_on_invalid && saved.games.some(game => !isValid(game, identity.config.validity_policy)))
+        throw new Error('saved invalid game retained use a new run name after review');
     return saved;
 }
 
@@ -335,21 +341,26 @@ async function main(argv) {
             const game = await detachDetails(await runLiveGame(sim, config, profile, job, gate), directory, i);
             game.record_hash = recordHash(game); report.games.push(game);
             report.profiles = compareProfiles(report.games, config);
-            report.compute_scaling = computeComparison(report.games);
-            report.strategy_comparison = computeComparison(report.games, 'pure_high', 'mixed_high');
-            report.depth_comparison = computeComparison(report.games, 'mixed_high', 'mixed_deep');
+            report.compute_scaling = computeComparison(report.games, 'pure_low', 'pure_high', 1.96, config.validity_policy);
+            report.strategy_comparison = computeComparison(report.games, 'pure_high', 'mixed_high', 1.96, config.validity_policy);
+            report.depth_comparison = computeComparison(report.games, 'mixed_high', 'mixed_deep', 1.96, config.validity_policy);
             report.assessment = assessBenchmark(report.games, config);
             report.coverage_comparison = compareCoverage(report.games);
             report.status = game.status !== 'completed' ? 'failed' : report.games.length === jobs.length ? 'completed' : 'running';
+            if (config.stop_on_invalid && !isValid(game, config.validity_policy)) report.status = 'invalid_game_stopped';
             if (runtimeBudget !== null) {
                 report.invocation_budget_seconds = runtimeBudget;
                 report.invocation_elapsed_seconds = (performance.now() - invocationStarted) / 1000;
             }
-            report.all_scheduled_games_valid = report.games.length === jobs.length && report.games.every(isValid);
+            report.all_scheduled_games_valid = report.games.length === jobs.length &&
+                report.games.every(game => isValid(game, config.validity_policy));
             await writeJsonAtomic(filename, report);
             console.log(`[hybrid-benchmark] games=${i + 1}/${jobs.length} profile=${profile.name} ` +
-                `opponent=${job.opponent} status=${report.games.at(-1).status} elapsed=${report.games.at(-1).elapsed_seconds.toFixed(1)}s`);
+                `opponent=${job.opponent} status=${game.status} valid=${isValid(game, config.validity_policy)} ` +
+                `rejections=${game.choice_rejections?.length || 0} disclosures=${game.choice_rejections?.filter(verifiedChoiceDisclosure).length || 0} ` +
+                `elapsed=${game.elapsed_seconds.toFixed(1)}s`);
             if (report.games.at(-1).status !== 'completed') throw new Error(report.games.at(-1).error || 'live hybrid game failed');
+            if (report.status === 'invalid_game_stopped') throw new Error('unverified choice rejection retained for review');
         }
         console.log(`[hybrid-benchmark] report=${filename}`);
     } finally { clearTimeout(timer); await lock.release(); }

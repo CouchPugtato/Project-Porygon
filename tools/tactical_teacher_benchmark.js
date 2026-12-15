@@ -3,7 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const {aggregateGames, hashFile, playGame} = require('./tactical_teacher_smoke');
-const {acquireRunLock, createResourceGate, writeJsonAtomic} = require('./counterfactual_rollout');
+const {acquireRunLock, createResourceGate, writeJsonAtomic, verifiedChoiceDisclosure} = require('./counterfactual_rollout');
 const {publishReplay, verifyReplays} = require('./tactical_demonstrations');
 const {summarizeDecisions} = require('./tactical_decision_audit');
 const {publishLabels, readLabels, targetFitEligible} = require('./target_learning');
@@ -22,17 +22,20 @@ function wilson(score, count) {
     return {low: (center - radius) / (1 + z2 / count), high: (center + radius) / (1 + z2 / count)};
 }
 
-function isValid(game) {
+function isValid(game, policy = 'strict') {
     return game.status === 'completed' && Array.isArray(game.choice_rejections) &&
-        game.choice_rejections.length === 0 && ['win', 'loss', 'draw'].includes(game.result?.result);
+        (game.choice_rejections.length === 0 || policy === 'verified_disclosures_v1' &&
+            game.choice_rejections.every(verifiedChoiceDisclosure)) &&
+        ['win', 'loss', 'draw'].includes(game.result?.result);
 }
 
-function summarize(games, opponents = OPPONENTS) {
+function summarize(games, opponents = OPPONENTS, policy = 'strict') {
+    const validGame = game => isValid(game, policy);
     const results = {};
     for (const opponent of new Set([...opponents, ...games.map(game => game.opponent)])) {
         const records = games.filter(game => game.opponent === opponent);
         const tally = subset => {
-            const valid = subset.filter(isValid);
+            const valid = subset.filter(validGame);
             const wins = valid.filter(game => game.result.result === 'win').length;
             const losses = valid.filter(game => game.result.result === 'loss').length;
             const draws = valid.length - wins - losses;
@@ -42,10 +45,13 @@ function summarize(games, opponents = OPPONENTS) {
         };
         results[opponent] = {...tally(records), sides: Object.fromEntries(['a', 'b'].map(side =>
             [side, tally(records.filter(game => game.teacher_side === side))])),
-        coverage: records.some(game => ['neural', 'hybrid'].includes(game.policy_mode)) ? null : aggregateGames(records.filter(isValid)),
+        coverage: records.some(game => ['neural', 'hybrid'].includes(game.policy_mode)) ? null : aggregateGames(records.filter(validGame)),
+        choice_disclosures: records.reduce((sum, game) => sum + (game.choice_rejections?.filter(verifiedChoiceDisclosure).length || 0), 0),
+        unverified_choice_rejections: records.reduce((sum, game) => sum +
+            (game.choice_rejections?.filter(rejection => !verifiedChoiceDisclosure(rejection)).length || 0), 0),
         choice_rejections: records.reduce((sum, game) => sum + (game.choice_rejections?.length || 0), 0)};
         if (records.some(game => game.target_intervention)) {
-            const valid = records.filter(isValid);
+            const valid = records.filter(validGame);
             const decisions = valid.reduce((sum, game) => sum + game.target_intervention.target_decisions, 0);
             const changed = valid.reduce((sum, game) => sum + game.target_intervention.retargeted_decisions, 0);
             results[opponent].target_intervention = {decisions, changed, rate: decisions ? changed / decisions : null};
