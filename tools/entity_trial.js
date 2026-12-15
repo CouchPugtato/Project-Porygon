@@ -85,6 +85,23 @@ async function native(...args) {
     return {...JSON.parse(stdout), seconds: (performance.now() - started) / 1000};
 }
 
+function targetingStats(trace, limit) {
+    let request, count = 0, damaging = 0, partner = 0;
+    for (const row of trace) {
+        if (row.type === 'request') request = row.payload;
+        if (row.type !== 'decision_accepted' || count++ >= limit) continue;
+        for (const [slot, part] of row.command.replace('/choose ', '').split(', ').entries()) {
+            const match = /^move (\d+)(?: terastallize)?(?: (-?[12]))?$/.exec(part);
+            if (!match || !match[2]) continue;
+            const move = request?.active?.[slot]?.moves?.[Number(match[1]) - 1];
+            if (!move || sim.Dex.moves.get(move.id || move.move).category === 'Status') continue;
+            damaging++;
+            if (Number(match[2]) === -(2 - slot)) partner++;
+        }
+    }
+    return {explicitly_targeted_damaging_moves: damaging, damaging_partner_targets: partner};
+}
+
 async function battle(checkpoint, contract, sequence, seed, index, training, opponent = 'random') {
     const pair = (training ? task.training : task.evaluation)[Math.floor(index / 2) % 2];
     const sides = index % 2 ? [...pair].reverse() : pair;
@@ -118,6 +135,7 @@ async function battle(checkpoint, contract, sequence, seed, index, training, opp
     game.seconds = (performance.now() - start) / 1000;
     game.teams = sides;
     game.seed = seed;
+    game.targeting = targetingStats(trace, decisions);
     if (game.status !== 'completed' || game.choice_rejections.length || !decisions ||
         trace.filter(row => row.type === 'decision_accepted').length !== decisions) {
         const error = new Error(game.error || 'invalid controlled battle');
@@ -167,7 +185,7 @@ async function cycle(directory, plan, family, seed, deadline) {
 
     async function evaluate(phase) {
         for (let job = state[phase].length; job < plan.eval_games * plan.opponents.length; job++) {
-            if (Date.now() >= deadline) throw new Error('trial time budget reached');
+            if (Date.now() + 150000 >= deadline) throw new Error('trial time budget reached');
             const i = job % plan.eval_games;
             const opponent = plan.opponents[Math.floor(job / plan.eval_games)];
             const bank = plan.eval_seeds[Math.floor(i / 4) % plan.eval_seeds.length];
@@ -175,19 +193,27 @@ async function cycle(directory, plan, family, seed, deadline) {
             game.profile = family;
             state[phase].push(game);
             await publish(manifest, state);
+            if ((job + 1) % 10 === 0) console.log(family, seed, phase,
+                (job + 1) + '/' + plan.eval_games * plan.opponents.length, 'evaluation games');
         }
     }
 
     await evaluate('before');
+    if (plan.milestones?.includes(state.consumed)) {
+        const phase = 'at_' + state.consumed;
+        state[phase] ??= [];
+        await evaluate(phase);
+    }
     while (!state.cutoff && state.consumed < plan.decisions) {
-        if (Date.now() >= deadline) throw new Error('trial time budget reached');
+        if (Date.now() + 150000 >= deadline) throw new Error('trial time budget reached');
         const started = performance.now();
         const index = state.training.length;
         const sequence = prefix + '_' + index + '.seq';
         const next = prefix + '_slot' + index % 2 + '.bin';
         const {game, trace} = await battle(state.checkpoint, contract, sequence, seed + 10000, index, true);
         await writeJsonAtomic(sequence + '.json', {behavior: state.sha256, game, trace});
-        const update = await native('update', state.checkpoint, sequence, next, plan.decisions - state.consumed);
+        const milestone = plan.milestones?.find(value => value > state.consumed) || plan.decisions;
+        const update = await native('update', state.checkpoint, sequence, next, milestone - state.consumed);
         if (update.episode !== game.decisions || update.consumed !== state.consumed + update.accepted ||
             update.updates !== 2 * (index + 1) || !Number.isFinite(update.kl)) throw new Error('inconsistent update');
         const sha256 = await hashFile(next);
@@ -199,39 +225,59 @@ async function cycle(directory, plan, family, seed, deadline) {
             break;
         }
         state.training_seconds += elapsed;
-        state.training.push({game, update, behavior: state.sha256, sequence_sha256: sequenceHash});
+        state.training.push({game, update, targeting: targetingStats(trace, update.accepted),
+            behavior: state.sha256, sequence_sha256: sequenceHash});
         state.checkpoint = next;
         state.sha256 = sha256;
         state.consumed = update.consumed;
+        if (plan.milestones?.includes(state.consumed) || plan.preset === 'learning' && state.consumed === plan.decisions) {
+            const snapshot = prefix + '_decisions' + state.consumed + '.bin';
+            await fs.copyFile(next, snapshot + '.tmp');
+            const handle = await fs.open(snapshot + '.tmp', 'r+');
+            try { await handle.sync(); } finally { await handle.close(); }
+            await fs.rename(snapshot + '.tmp', snapshot);
+            state.snapshots ??= [];
+            state.snapshots.push({decisions: state.consumed, checkpoint: snapshot, sha256});
+        }
         await publish(manifest, state);
         console.log(family, seed, state.consumed + '/' + plan.decisions, 'decisions', update.seconds.toFixed(2) + 's');
+        if (plan.milestones?.includes(state.consumed)) {
+            const phase = 'at_' + state.consumed;
+            state[phase] ??= [];
+            await publish(manifest, state);
+            await evaluate(phase);
+        }
     }
     await evaluate('after');
     return state;
 }
 
 async function main(name, preset) {
-    if (!/^run_[0-9]+_[a-z0-9_]+$/.test(name) || !['smoke', 'pilot', 'timed'].includes(preset))
-        throw new Error('usage: node tools/entity_trial.js run_NUMBER_NAME smoke|pilot|timed');
+    if (!/^run_[0-9]+_[a-z0-9_]+$/.test(name) || !['smoke', 'pilot', 'timed', 'learning'].includes(preset))
+        throw new Error('usage: node tools/entity_trial.js run_NUMBER_NAME smoke|pilot|timed|learning');
     const directory = path.join(root, 'models/diagnostics', name);
     await fs.mkdir(directory, {recursive: true});
     const lock = await acquireRunLock(directory);
     try {
         const file = path.join(directory, 'plan.json');
         const plan = {preset, identity: await identity(), seeds: preset === 'smoke' ? [46301] : [46401, 46402, 46403],
-            decisions: preset === 'smoke' ? 8 : preset === 'pilot' ? 32 : 2048,
+            decisions: preset === 'learning' ? 5000 : preset === 'smoke' ? 8 : preset === 'pilot' ? 32 : 2048,
+            milestones: preset === 'learning' ? [1000, 2500] : [],
             training_seconds: preset === 'timed' ? 12 : null,
             opponents: preset === 'smoke' ? ['random'] : ['random', 'tactical'],
-            eval_games: preset === 'smoke' ? 4 : 8,
-            eval_seeds: preset === 'smoke' ? [66301] : [66401, 76401], cap_seconds: preset === 'smoke' ? 300 : 1200};
+            eval_games: preset === 'learning' ? 40 : preset === 'smoke' ? 4 : 8,
+            eval_seeds: preset === 'smoke' ? [66301] : [66401, 76401],
+            cap_seconds: preset === 'learning' ? 7200 : preset === 'smoke' ? 300 : 1200};
         const prior = await read(file);
         if (prior && digest(prior) !== digest(plan)) throw new Error('trial identity changed');
         if (!prior) await writeJsonAtomic(file, plan);
         const deadline = Date.now() + 1000 * plan.cap_seconds;
         const results = [], paired = {};
-        for (const seed of plan.seeds) for (const family of ['entity', 'flat']) {
+        for (const seed of plan.seeds) for (const family of preset === 'learning' ? ['entity'] : ['entity', 'flat']) {
             const state = await cycle(directory, plan, family, seed, deadline);
-            (paired[seed] ??= []).push(...state.after);
+            (paired[seed] ??= []).push(...(preset === 'learning' ?
+                [...state.before.map(game => ({...game, profile: 'initial'})),
+                    ...state.after.map(game => ({...game, profile: 'trained'}))] : state.after));
             for (const opponent of plan.opponents) {
                 const wins = phase => state[phase].filter(game =>
                     game.opponent === opponent && game.result.result === 'win').length;
@@ -240,7 +286,9 @@ async function main(name, preset) {
                     before: wins('before'), after: wins('after'), eval_games: plan.eval_games});
             }
         }
-        for (const seed of plan.seeds) paired[seed] = computeComparison(paired[seed], 'flat', 'entity');
+        for (const seed of plan.seeds) paired[seed] = preset === 'learning' ?
+            computeComparison(paired[seed], 'initial', 'trained') :
+            computeComparison(paired[seed], 'flat', 'entity');
         await writeJsonAtomic(path.join(directory, 'results.json'), {results, paired});
         console.table(results);
     } catch (error) {
@@ -254,4 +302,4 @@ if (require.main === module) main(...process.argv.slice(2)).catch(error => {
     process.exitCode = 1;
 });
 
-module.exports = {battle, cycle, identity, task, verify};
+module.exports = {battle, cycle, identity, task, verify, targetingStats};

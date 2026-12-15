@@ -52,14 +52,16 @@ test('interrupted collection and stale update files replay exactly once',
         const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'entity-recovery-'));
         t.after(() => fs.rm(dir, {recursive: true, force: true}));
         const plan = {identity: await identity(), opponents: ['random'], eval_seeds: [91035],
-            eval_games: 2, decisions: 6};
+            eval_games: 2, decisions: 6, milestones: [3]};
         const manifest = path.join(dir, 'entity_17.json');
         const invoke = deadline => cycle(dir, plan, 'entity', 17, deadline);
         await assert.rejects(invoke(0), /budget/);
         const initial = await fs.readFile(manifest);
-        const first = await invoke(Date.now() + 90000);
+        const first = await invoke(Date.now() + 300000);
         assert.equal(first.consumed, 6);
-        assert.equal(first.training.length, 1);
+        assert.equal(first.training.length, 2);
+        assert.equal(first.at_3.length, 2);
+        assert.equal(first.snapshots[0].decisions, 3);
         const {spawnSync} = require('node:child_process');
         const exe = path.resolve('build-local/entity', process.platform === 'win32' ? 'entity_trial.exe' : 'entity_trial');
         const record = JSON.parse(await fs.readFile(path.join(dir, 'entity_17_0.seq.json'), 'utf8'));
@@ -76,7 +78,7 @@ test('interrupted collection and stale update files replay exactly once',
         await assert.rejects(fs.access(bad), {code: 'ENOENT'});
         // simulate loss of the manifest publication after a complete native update
         await fs.writeFile(manifest, initial);
-        const restored = await invoke(Date.now() + 90000);
+        const restored = await invoke(Date.now() + 300000);
         assert.equal(restored.sha256, first.sha256);
         assert.equal(restored.training[0].sequence_sha256, first.training[0].sequence_sha256);
         assert.equal(restored.training[0].update.updates, 2);
@@ -84,6 +86,21 @@ test('interrupted collection and stale update files replay exactly once',
         await fs.appendFile(restored.checkpoint, 'bad');
         await assert.rejects(invoke(0), /checkpoint changed/);
     });
+
+test('partner damage counts exclude support moves and self targeting', () => {
+    const {targetingStats} = require('./entity_trial');
+    const trace = [
+        {type: 'request', payload: {active: [
+            {moves: [{id: 'thunderbolt'}, {id: 'helpinghand'}]}, {moves: [{id: 'surf'}]}]}},
+        {type: 'decision_accepted', command: '/choose move 1 -2, move 1 -1'},
+        {type: 'decision_accepted', command: '/choose move 2 -2, move 1 1'},
+        {type: 'decision_accepted', command: '/choose move 1 -1, move 1 2'},
+    ];
+    assert.deepEqual(targetingStats(trace, 3),
+        {explicitly_targeted_damaging_moves: 5, damaging_partner_targets: 2});
+    assert.deepEqual(targetingStats(trace, 1),
+        {explicitly_targeted_damaging_moves: 2, damaging_partner_targets: 2});
+});
 
 test('changing unrevealed reserves and move order leaves the player view unchanged', () => {
     const {Battle} = require('../external/pokemon-showdown/dist/sim');

@@ -177,6 +177,14 @@ static void learn(int family) {
     CHECK(trial_forward(&m, &d, zero, a));
     CHECK(likelihood(&a->policy, &d) > d.logp && a->policy.value > d.value);
     CHECK(m.first->decoder.bias[TARGET + 2] != 0 && m.first->decoder.bias[VALUE] != 0);
+    CHECK(a->policy.conditional[0].logp[0][2] > log(1.0 / 3));
+    double recurrent_change = 0, encoder_change = 0;
+    for (int i = 0; i < m.inputs * GATES; i++) recurrent_change += fabs(m.first->input[i]);
+    float *encoder_moments = representation(m.first, m.inputs);
+    size_t encoder_count = m.family == ENTITY_GRU ? sizeof(Encoder) / sizeof(float) :
+                                                   sizeof(FlatEncoder) / sizeof(float);
+    for (size_t i = 0; i < encoder_count; i++) encoder_change += fabs(encoder_moments[i]);
+    CHECK(recurrent_change > 0 && encoder_change > 0);
     for (int i = 0; i < 32; i++) {
         float dh[MEMORY] = {0};
         trial_backward(&m, a, &d, dh, -1, 0, a->policy.value - 1);

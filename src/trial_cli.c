@@ -130,14 +130,26 @@ int main(int argc, char **argv) {
             double seconds = (double)(clock() - start) / CLOCKS_PER_SEC;
             ok = ok && save_trial(&m, argv[4], id.contract);
             if (ok) {
-                double mse = 0;
+                double mse = 0, after_mse = 0, entropy = 0, log_change = 0;
+                Step *step = calloc(1, sizeof(Step));
+                float hidden[MEMORY] = {0};
+                if (!step) return 1;
                 for (int i = 0; i < t->count; i++) {
                     double error = t->steps[i].value - t->reward;
                     mse += error * error;
+                    if (!trial_forward(&m, t->steps + i, hidden, step)) return 1;
+                    memcpy(hidden, step->hidden, sizeof(hidden));
+                    error = step->policy.value - t->reward;
+                    after_mse += error * error;
+                    entropy += step->policy.entropy;
+                    log_change += likelihood(&step->policy, t->steps + i) - t->steps[i].logp;
                 }
+                free(step);
                 printf("{\"consumed\":%u,\"updates\":%u,\"accepted\":%d,\"episode\":%d,\"kl\":%.10g,\"kernel_"
-                       "seconds\":%.6f,\"behavior_terminal_mse\":%.8g}\n",
-                       m.consumed, m.updates, n, t->count, kl, seconds, mse / t->count);
+                       "seconds\":%.6f,\"behavior_terminal_mse\":%.8g,\"updated_terminal_mse\":%.8g,"
+                       "\"updated_entropy\":%.8g,\"mean_log_probability_change\":%.8g}\n",
+                       m.consumed, m.updates, n, t->count, kl, seconds, mse / t->count,
+                       after_mse / t->count, entropy / t->count, log_change / t->count);
             } else
                 fprintf(stderr, "update rejected kl %.8g\n", kl);
         }
