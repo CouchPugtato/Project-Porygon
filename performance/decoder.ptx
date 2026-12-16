@@ -1,0 +1,121 @@
+.version 7.0
+.target sm_75
+.address_size 64
+
+.visible .entry decoder(
+    .param .u64 inputs,
+    .param .u64 derivatives,
+    .param .u64 output,
+    .param .u32 count,
+    .param .u32 mixed
+)
+{
+    .reg .pred p, q;
+    .reg .b32 i, j, k, t, rows, halfmode;
+    .reg .b64 x, d, y, offset;
+    .reg .f32 a, b, sum;
+    .reg .b16 h;
+    mov.u32 t, %ctaid.x;
+    mov.u32 i, %ntid.x;
+    mov.u32 j, %tid.x;
+    mad.lo.u32 t, t, i, j;
+    setp.ge.u32 p, t, 32896;
+    @p bra done;
+    div.u32 i, t, 257;
+    rem.u32 j, t, 257;
+    ld.param.u64 x, [inputs];
+    ld.param.u64 d, [derivatives];
+    ld.param.u64 y, [output];
+    ld.param.u32 rows, [count];
+    ld.param.u32 halfmode, [mixed];
+    setp.eq.u32 q, halfmode, 0;
+    mul.wide.u32 offset, i, 4;
+    add.u64 x, x, offset;
+    mul.wide.u32 offset, j, 4;
+    add.u64 d, d, offset;
+    mul.wide.u32 offset, t, 4;
+    add.u64 y, y, offset;
+    mov.f32 sum, 0f00000000;
+    mov.u32 k, 0;
+next:
+    ld.global.f32 a, [x];
+    ld.global.f32 b, [d];
+    @q bra accumulate;
+    cvt.rn.f16.f32 h, a;
+    cvt.f32.f16 a, h;
+    mul.rn.f32 b, b, 0f43800000;
+    cvt.rn.f16.f32 h, b;
+    cvt.f32.f16 b, h;
+    mul.rn.f32 b, b, 0f3b800000;
+accumulate:
+    mul.rn.f32 a, a, b;
+    add.rn.f32 sum, sum, a;
+    add.u64 x, x, 512;
+    add.u64 d, d, 1028;
+    add.u32 k, k, 1;
+    setp.lt.u32 p, k, rows;
+    @p bra next;
+    st.global.f32 [y], sum;
+done:
+    ret;
+}
+
+.visible .entry adam(
+    .param .u64 weights,
+    .param .u64 gradients,
+    .param .u64 first,
+    .param .u64 second,
+    .param .u32 size,
+    .param .f32 scale,
+    .param .f32 correction1,
+    .param .f32 correction2
+)
+{
+    .reg .pred p;
+    .reg .b32 i, j, k, n;
+    .reg .b64 w, g, a, b, offset;
+    .reg .f32 v, m, r, value, s, s1, s2, tmp;
+    mov.u32 i, %ctaid.x;
+    mov.u32 j, %ntid.x;
+    mov.u32 k, %tid.x;
+    mad.lo.u32 i, i, j, k;
+    ld.param.u32 n, [size];
+    setp.ge.u32 p, i, n;
+    @p bra finish;
+    ld.param.u64 w, [weights];
+    ld.param.u64 g, [gradients];
+    ld.param.u64 a, [first];
+    ld.param.u64 b, [second];
+    ld.param.f32 s, [scale];
+    ld.param.f32 s1, [correction1];
+    ld.param.f32 s2, [correction2];
+    mul.wide.u32 offset, i, 4;
+    add.u64 w, w, offset;
+    add.u64 g, g, offset;
+    add.u64 a, a, offset;
+    add.u64 b, b, offset;
+    ld.global.f32 v, [g];
+    ld.global.f32 m, [a];
+    ld.global.f32 r, [b];
+    ld.global.f32 value, [w];
+    mul.rn.f32 v, v, s;
+    mul.rn.f32 m, m, 0f3f666666;
+    mul.rn.f32 tmp, v, 0f3dcccccd;
+    add.rn.f32 m, m, tmp;
+    mul.rn.f32 r, r, 0f3f7fbe77;
+    mul.rn.f32 tmp, v, 0f3a83126f;
+    mul.rn.f32 tmp, tmp, v;
+    add.rn.f32 r, r, tmp;
+    st.global.f32 [a], m;
+    st.global.f32 [b], r;
+    mul.rn.f32 m, m, s1;
+    mul.rn.f32 m, m, 0f37fba882;
+    mul.rn.f32 r, r, s2;
+    sqrt.rn.f32 r, r;
+    add.rn.f32 r, r, 0f322bcc77;
+    div.rn.f32 tmp, m, r;
+    sub.rn.f32 value, value, tmp;
+    st.global.f32 [w], value;
+finish:
+    ret;
+}

@@ -1,0 +1,19 @@
+{
+    "run": "resident_cpu_smoke",
+    "source": "models/diagnostics/run_0471_entity_diversity_250k/plan.json",
+    "decisions": 128,
+    "trainingSeed": 63510000,
+    "evaluationSeed": 73510000,
+    "gamesPerOpponent": 4,
+    "tacticalPercent": 10,
+    "seedWorkers": 2,
+    "evaluationWorkers": 3,
+    "batch": 1,
+    "snapshotBatches": 8,
+    "cpuPercent": 65,
+    "memoryPercent": 65,
+    "gpuPercent": 65,
+    "backend": "cpu",
+    "gpus": [],
+    "seconds": 600
+}

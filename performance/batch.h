@@ -1,0 +1,20 @@
+#pragma once
+#include "trial_store.h"
+
+enum { LANES = 4 };
+
+typedef struct {
+    float x[MAX_STEPS][MEMORY];
+    float dy[MAX_STEPS][OUTPUTS];
+    int rows;
+} Projection;
+
+int batch_update(Trial *model, Trajectory **episodes, int count, int limit, double *kl);
+int device_open(const char *path, int mixed);
+int device_active(void);
+int device_adam(Trial *model, int count);
+int device_sync(Trial *model);
+int device_project(Projection *records, int count, float *weights);
+void device_close(void);
+double device_seconds(void);
+
