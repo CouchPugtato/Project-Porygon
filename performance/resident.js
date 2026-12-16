@@ -73,9 +73,14 @@ class Resident {
         if (this.failure) throw this.failure;
     }
     player(slot, seed, trace, finish) {
+        let ended = false;
         return {
             start: () => this.receive(slot, 'ready', 'begin ' + slot + ' ' + seed),
             send: payload => {
+                // showdown can append debug events after the final knockout
+                if (ended && payload.type === 'event') return;
+                if (ended) throw Error('unexpected message after battle end ' + payload.type);
+                if (payload.type === 'battle_end') ended = true;
                 if (trace && (payload.type === 'request' || payload.type === 'decision_accepted')) trace.push(payload);
                 this.send(slot + ' ' + JSON.stringify(payload));
             },

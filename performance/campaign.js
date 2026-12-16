@@ -40,7 +40,12 @@ async function prepare(file, settings) {
     const gate = await read(checkFile('plan.json'));
     if (!gate) throw Error('missing paired learning check');
     const hashes = await engine();
-    if (digest(gate.hashes) !== digest(hashes)) throw Error('learning engine changed');
+    const sameEngine = digest(gate.hashes) === digest(hashes);
+    const corrections = await read(path.join(__dirname,'terminal_fix.json'));
+    if (!sameEngine && (gate.hashes['resident.js'] !== corrections.before ||
+        hashes['resident.js'] !== corrections.after ||
+        digest({...gate.hashes,'resident.js':corrections.after}) !== digest(hashes)))
+        throw Error('learning engine changed');
     const parents = await checkpoints(original, 250000);
     if (digest(parents) !== digest(gate.parents)) throw Error('parent mismatch');
     const result = await resume(checkFile('result.json'), digest(gate), {});
@@ -66,7 +71,18 @@ async function prepare(file, settings) {
         primary:'final versus 250k paired score against random on new species',
         secondary:'tactical transfer and equal weight development selection with earlier ties',
         promotion:false};
-    return freeze(file,plan);
+    const saved = await read(file('plan.json'));
+    if (!saved || digest(saved) === digest(plan)) return freeze(file,plan);
+    // preserve the original recovery keys and bind the protocol correction separately
+    if (digest(saved) !== corrections.plan || digest({...saved,hashes:{...saved.hashes,
+        'resident.js':corrections.after,campaign:hashes.campaign}}) !== digest(plan))
+        throw Error('incompatible campaign revision');
+    const revision = {source:digest(saved), plan:digest(plan), hashes, change:'ignore trailing simulator events after battle end'};
+    const revisionFile = file('terminal_revision.json');
+    const existing = await read(revisionFile);
+    if (existing && digest(existing) !== digest(revision)) throw Error('campaign revision changed');
+    if (!existing) await writeJsonAtomic(revisionFile,revision);
+    return {...plan,file,id:digest(saved)};
 }
 
 function compareJobs(before, after) {

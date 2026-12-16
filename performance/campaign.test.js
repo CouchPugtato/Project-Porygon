@@ -85,3 +85,17 @@ test('campaign advances and resumes with frozen opponents and separate controls'
     assert.equal(confirmation.final,250064);
     for (const m of [...plan.history,...parents]) assert.equal(await hashFile(m.checkpoint),m.sha256);
 });
+
+test('late simulator events stay out of the next resident episode', () => {
+    const {Resident} = require('./resident');
+    const sent = [];
+    const host = {send: line => sent.push(line)};
+    const first = Resident.prototype.player.call(host,0,10);
+    first.send({type:'battle_end'});
+    first.send({type:'event',line:'|debug|AfterMoveSecondarySelf'});
+    assert.throws(() => first.send({type:'decision_accepted'}),/after battle end/);
+    const second = Resident.prototype.player.call(host,0,11);
+    second.send({type:'event',line:'|turn|1'});
+    assert.equal(sent.length,2);
+    assert.ok(sent[1].includes('|turn|1'));
+});
