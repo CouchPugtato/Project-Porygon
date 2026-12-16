@@ -49,10 +49,10 @@ function actions(trace, count) {
         moves: parts.filter(p => p.startsWith('move ')).length, tera: parts.filter(p => p.includes('terastallize')).length};
 }
 
-function checkCursor(state, parent) {
-    let consumed = 5000;
+function checkCursor(state, parent, targets = milestones) {
+    let consumed = targets[0];
     for (const [i, {game, update}] of state.training.entries()) {
-        const remaining = milestones.find(n => n > consumed) - consumed;
+        const remaining = targets.find(n => n > consumed) - consumed;
         if (game.index !== i || game.decisions !== update.episode || !(update.accepted > 0) ||
             update.accepted !== Math.min(remaining, game.decisions) || update.updates !== parent.updates + 2 * (i + 1) ||
             update.consumed !== consumed + update.accepted || !Number.isFinite(update.kl) || update.kl > 0.05 ||
@@ -61,7 +61,7 @@ function checkCursor(state, parent) {
         consumed = update.consumed;
     }
     if (state.consumed !== consumed || state.seed !== parent.seed ||
-        state.snapshots.map(s => s.decisions).join() !== milestones.filter(n => n <= consumed).join())
+        state.snapshots.map(s => s.decisions).join() !== targets.filter(n => n <= consumed).join())
         throw new Error('inconsistent continuation cursor');
 }
 
@@ -72,22 +72,31 @@ async function resume(name, id, initial) {
     return saved.state;
 }
 
+// rotate opponent assignments across paired games and team slots
+function opponentAt(index, percent = 0) {
+    const pair = Math.floor(index / 2);
+    const cycle = Math.floor(pair / 10);
+    return (pair + 3 * cycle) % 10 < percent / 10 ? 'tactical' : 'random';
+}
+
 async function train(ctx, parent, goal) {
-    const prefix = file(String(parent.seed));
+    const prefix = (ctx.file ?? file)(String(parent.seed));
+    const initial = ctx.milestones[0];
+    if (!ctx.milestones.includes(goal)) throw new Error('unknown training milestone');
     const manifest = prefix + '.json';
     const {checkpoint, sha256, seed, contract} = parent;
-    const state = await resume(manifest, ctx.id, {seed, checkpoint, sha256, consumed: 5000,
-        snapshots: [{checkpoint, sha256, decisions: 5000}], training: []});
-    checkCursor(state, parent);
+    const state = await resume(manifest, ctx.id, {seed, checkpoint, sha256, consumed: initial,
+        snapshots: [{checkpoint, sha256, decisions: initial}], training: []});
+    checkCursor(state, parent, ctx.milestones);
     if (await hashFile(state.checkpoint) !== state.sha256) throw new Error('active checkpoint changed');
     while (state.consumed < goal) {
-        ctx.check();
+        await ctx.check();
         const start = performance.now();
         const index = state.training.length;
         const sequence = prefix + '_' + index + '.seq';
         const next = prefix + '_slot' + index % 2 + '.bin';
         const {game, trace} = await battle(state.checkpoint, contract, sequence,
-            ctx.training.seed_offset + seed * 10000, index, true, 'random',
+            ctx.training.seed_offset + seed * 10000, index, true, opponentAt(index, ctx.training.tactical),
             {teams: ctx.teams, pair: matchup('training', index)});
         await writeJsonAtomic(sequence + '.json', {behavior: state.sha256, game, trace});
         const update = await native('update', state.checkpoint, sequence, next, goal - state.consumed);
@@ -104,7 +113,7 @@ async function train(ctx, parent, goal) {
             if (await hashFile(snapshot) !== hash) throw new Error('snapshot copy failed');
             state.snapshots.push({decisions: goal, checkpoint: snapshot, sha256: hash});
         }
-        checkCursor(state, parent);
+        checkCursor(state, parent, ctx.milestones);
         await publish(manifest, state);
         if (state.training.length % 50 === 0 || state.consumed === goal)
             console.log('[train]', seed, state.consumed + '/' + goal, 'decisions', state.training.length, 'games');
@@ -124,18 +133,18 @@ function summarize(games) {
 async function evaluate(ctx, parent, snapshot, split, opponent) {
     const {checkpoint, sha256, decisions} = snapshot;
     if (await hashFile(checkpoint) !== sha256) throw new Error('frozen checkpoint changed');
-    const name = file([split, parent.seed, decisions, opponent].join('_') + '.json');
+    const name = (ctx.file ?? file)([split, parent.seed, decisions, opponent].join('_') + '.json');
     const state = await resume(name, digest([ctx.id, sha256, split, opponent]), {games: []});
     const games = state.games;
     const limit = ctx[split][opponent];
     if (games.length > limit || games.some((game, i) => game.index !== i || game.opponent !== opponent ||
         game.training_seed !== parent.seed || game.seed !== ctx[split].seed)) throw new Error('invalid evaluation cursor');
     while (games.length < limit) {
-        ctx.check();
+        await ctx.check();
         const index = games.length;
         const schedule = {teams: ctx.teams, pair: matchup(split, index)};
         const {game, trace} = await battle(checkpoint, parent.contract, '-', ctx[split].seed, index, false, opponent, schedule);
-        games.push({...game, training_seed: parent.seed, profile: decisions === 5000 ? 'initial' : 'trained',
+        games.push({...game, training_seed: parent.seed, profile: decisions === ctx.milestones[0] ? 'initial' : 'trained',
             actions: actions(trace, game.decisions)});
         await publish(name, state);
         if (games.length === limit) console.log('[eval]', split, parent.seed, decisions, opponent, summarize(games).wins + '/' + limit);
@@ -211,4 +220,4 @@ async function main(stage) {
 }
 
 if (require.main === module) main(process.argv[2]).catch(error => {console.error(error.message); process.exitCode = 1;});
-module.exports = {actions, checkCursor, summarize};
+module.exports = {actions, checkCursor, summarize, train, evaluate, resume, opponentAt};
