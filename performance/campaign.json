@@ -1,0 +1,26 @@
+{
+    "run": "run_0473_entity_500k",
+    "decisions": 50000,
+    "trainingSeed": 120000000,
+    "evaluationSeed": 170000000,
+    "confirmationSeed": 180000000,
+    "gamesPerOpponent": 64,
+    "confirmationGames": 448,
+    "seedWorkers": 3,
+    "evaluationWorkers": 4,
+    "snapshotBatches": 32,
+    "cpuPercent": 65,
+    "memoryPercent": 65,
+    "gpuPercent": 65,
+    "backend": "cpu",
+    "gpus": [],
+    "seconds": 6900,
+    "campaignSeconds": 43200,
+    "opponents": [
+        {"tactical": 30, "historical": 10},
+        {"tactical": 30, "historical": 20},
+        {"tactical": 40, "historical": 20},
+        {"tactical": 40, "historical": 30},
+        {"tactical": 50, "historical": 30}
+    ]
+}

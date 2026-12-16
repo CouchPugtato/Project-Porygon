@@ -72,28 +72,37 @@ class Resident {
         await done;
         if (this.failure) throw this.failure;
     }
-    async game(slot, teams, split, seed, index, opponent) {
-        const pair = matchup(split, index);
+    player(slot, seed, trace, finish) {
+        return {
+            start: () => this.receive(slot, 'ready', 'begin ' + slot + ' ' + seed),
+            send: payload => {
+                if (trace && (payload.type === 'request' || payload.type === 'decision_accepted')) trace.push(payload);
+                this.send(slot + ' ' + JSON.stringify(payload));
+            },
+            nextMessage: async type => {
+                const msg = await this.receive(slot, type);
+                if (type === 'episode_complete' && finish) finish(msg);
+                return msg;
+            },
+            terminate() {},
+            async close() {},
+        };
+    }
+    async game(slot, teams, split, seed, index, opponent, history, assigned) {
+        const pair = assigned ? [...assigned] : matchup(split, index);
         if (index % 2) pair.reverse();
         const trace = [];
         let episode;
         const game = await playGame(sim, {seed, format: task.format, tactical_teacher: false,
             battle_timeout_seconds: 60}, index, {
             opponent, matchedTeams: true, teams: pair.map(i => sim.Teams.pack(teams[i])),
-            agentFactory: (_, seeds, side) => [0,1].map(i => i === side ? {
-                start: () => this.receive(slot, 'ready', 'begin ' + slot + ' ' + seeds.inference[i]),
-                send: payload => {
-                    if (payload.type === 'request' || payload.type === 'decision_accepted') trace.push(payload);
-                    this.send(slot + ' ' + JSON.stringify(payload));
-                },
-                nextMessage: async type => {
-                    const msg = await this.receive(slot, type);
-                    if (type === 'episode_complete') episode = msg;
-                    return msg;
-                },
-                terminate() {},
-                async close() {},
-            } : opponent === 'random' ? null : new AgentProcess(teacher, seeds.inference[i], null, 1, true)),
+            agentFactory: (_, seeds, side) => [0,1].map(i => {
+                if (i === side) return this.player(slot, seeds.inference[i], trace, msg => {episode = msg;});
+                if (opponent === 'random') return null;
+                if (opponent === 'historical') return history.player(slot, seeds.inference[i]);
+                if (opponent !== 'tactical') throw Error('unknown opponent');
+                return new AgentProcess(teacher, seeds.inference[i], null, 1, true);
+            }),
         });
         if (game.status !== 'completed' || game.choice_rejections.length || !episode?.decisions ||
             trace.filter(row => row.type === 'decision_accepted').length !== episode.decisions)

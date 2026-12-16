@@ -29,11 +29,12 @@ async function verify(model) {
     if (await hashFile(model.checkpoint) !== model.sha256) throw Error('changed checkpoint ' + model.checkpoint);
 }
 
-async function collect(worker, plan, index, count, seed, split, opponent) {
+async function collect(worker, plan, index, count, seed, split, opponent, history) {
     const start = now();
     const games = await Promise.all(Array.from({length: count}, (_, slot) =>
         worker.game(slot, plan.teams, split, seed, index + slot,
-            opponent ?? opponentAt(index + slot, plan.config.tacticalPercent))));
+            opponent ?? opponentAt(index + slot, plan.config.tacticalPercent), history,
+            split === 'training' ? plan.pair?.(index + slot) : undefined)));
     return {games, collection: now() - start, inference: games.reduce((s,g) => s + g.inference, 0)};
 }
 
@@ -50,14 +51,25 @@ async function train(plan, parent, lane) {
     await verify(state.model);
     if (state.model.decisions === goal) return state;
     const worker = new Resident(state.model, config.batch, config.backend, lane.uuid);
+    let history, historyHash;
     let consumed = state.model.decisions;
     try {
         const ready = await worker.receive(-1, 'ready');
         if (ready.consumed !== consumed || ready.updates !== state.model.updates) throw Error('checkpoint cursor mismatch');
         while (consumed < goal) {
             const wait = await lane.check() + (state.batches ? 0 : lane.wait);
+            const match = plan.schedule?.(state.index, lane.index);
+            if (match?.model && historyHash !== match.model.sha256) {
+                if (history) await history.close();
+                await verify(match.model);
+                history = new Resident(match.model, config.batch, 'cpu');
+                const ready = await history.receive(-1, 'ready');
+                if (ready.consumed !== match.model.decisions || ready.updates !== match.model.updates)
+                    throw Error('historical checkpoint cursor mismatch');
+                historyHash = match.model.sha256;
+            }
             const batch = await collect(worker, plan, state.index, config.batch,
-                config.trainingSeed + lane.index * 1000000, 'training');
+                config.trainingSeed + lane.index * 1000000, 'training', match?.opponent, history);
             const update = await worker.receive(-1, 'update', 'update ' + config.batch + ' ' + (goal - consumed));
             const count = batch.games.reduce((s,g) => s + g.decisions, 0);
             if (update.accepted !== Math.min(count, goal - consumed) || update.consumed !== consumed + update.accepted ||
@@ -68,7 +80,8 @@ async function train(plan, parent, lane) {
             state.index += config.batch;
             const row = {decisions: update.accepted, games: config.batch, collection: batch.collection,
                 inference: batch.inference, update: update.seconds, gpu: update.gpu, kl: update.kl, wait,
-                outcomes: batch.games.map(g => [g.opponent, g.result.reward, g.decisions]), device: lane.uuid ?? 'cpu'};
+                history: match?.model?.sha256, outcomes: batch.games.map(g => [g.opponent, g.result.reward, g.decisions]),
+                device: lane.uuid ?? 'cpu'};
             state.rows.push(row);
             if (state.batches % config.snapshotBatches && consumed < goal) continue;
             const start = now();
@@ -80,7 +93,7 @@ async function train(plan, parent, lane) {
             await publish(manifest, state);
             console.log('[resident]', parent.seed, consumed + '/' + goal, 'decisions', state.index, 'games');
         }
-    } finally { await worker.close(); }
+    } finally { await Promise.all([worker.close(), history?.close()]); }
     return state;
 }
 
@@ -107,7 +120,8 @@ async function evaluate(plan, jobs, limits, deadline) {
                     await lane.check();
                     const index = cursor();
                     for (const side of [0,1]) {
-                        const batch = await collect(worker, plan, index + side, 1, config.evaluationSeed, 'development', opponent);
+                        const batch = await collect(worker, plan, index + side, 1, config.evaluationSeed,
+                            plan.split ?? 'development', opponent);
                         state.games.push({...batch.games[0], training_seed: model.seed, profile: label, seconds: batch.collection});
                     }
                     if (state.games.length % 16 === 0 || cursor() >= config.gamesPerOpponent) await publish(output, state);
@@ -119,10 +133,18 @@ async function evaluate(plan, jobs, limits, deadline) {
     const summary = {};
     for (const opponent of ['random','tactical']) {
         const group = games.filter(g => g.opponent === opponent);
-        const paired = assess(group, config.gamesPerOpponent);
+        const paired = assess(group.filter(g => g.profile !== 'parent'), config.gamesPerOpponent);
         const stats = label => summarize(group.filter(g => g.profile === label));
         summary[opponent] = {before: stats('initial'), after: stats('trained'),
             paired_gain: paired.mean_score_gain, interval: paired.interval};
+        if (group.some(g => g.profile === 'parent')) {
+            summary[opponent].parent = stats('parent');
+            for (const label of ['initial','trained']) {
+                const comparison = assess(group.filter(g => g.profile === 'parent' || g.profile === label)
+                    .map(g => ({...g, profile: g.profile === 'parent' ? 'initial' : 'trained'})), config.gamesPerOpponent);
+                summary[opponent][label + '_vs_parent'] = {gain: comparison.mean_score_gain, interval: comparison.interval};
+            }
+        }
     }
     return summary;
 }
