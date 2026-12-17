@@ -12,7 +12,7 @@ static double temperature = 1;
 typedef struct {
     RawBattleState state;
     Trajectory data;
-    float hidden[MEMORY];
+    float hidden[MEMORY], proposed[MEMORY];
     char command[256];
     int pending, terminal, done;
     unsigned rng;
@@ -30,9 +30,15 @@ static int process(Trial *model, Actor *a, Step *s, int slot, const char *line) 
     }
     if (strcmp(t->battle, msg.battle_id)) return 0;
     if (a->pending >= 0) {
-        if (msg.type != RUNTIME_MSG_DECISION || msg.accepted != 1 || msg.request_id != a->pending ||
+        if (msg.type != RUNTIME_MSG_DECISION || msg.accepted < 0 || msg.request_id != a->pending ||
             strcmp(a->command, msg.command)) return 0;
-        t->count++;
+        // only accepted requests advance the recurrent state
+        if (msg.accepted) {
+            memcpy(a->hidden,a->proposed,sizeof(a->hidden));
+            t->count++;
+        } else {
+            memset(t->steps+t->count,0,sizeof(Decision));
+        }
         a->pending = -1;
     } else if (a->terminal) {
         if (msg.type != RUNTIME_MSG_BATTLE_END) return 0;
@@ -54,7 +60,7 @@ static int process(Trial *model, Actor *a, Step *s, int slot, const char *line) 
         if (!trial_forward(model, d, a->hidden, s) || !temper_turn(&s->policy, temperature) ||
             !select_turn(&s->policy, d, &a->rng, a->command, sizeof(a->command))) return 0;
         a->inference += wall_time() - start;
-        memcpy(a->hidden, s->hidden, sizeof(a->hidden));
+        memcpy(a->proposed, s->hidden, sizeof(a->proposed));
         a->pending = msg.request_id;
         char json[1024];
         runtime_emit_action_json(json, sizeof(json), t->battle, a->pending,
@@ -76,7 +82,18 @@ static int serve(Trial *model, Identity *id, int slots) {
     Step *step = calloc(1, sizeof(Step));
     char line[65536];
     int clean = 0;
+    Coaching coach = {0};
+    const char *examples=getenv("PORYGON_COACH_FILE");
     if (!actors || !step) goto end;
+    if (examples) {
+        const char *span=getenv("PORYGON_COACH_SPAN");
+        if (!span || sscanf(span,"%u %u %u",&coach.start,&coach.budget,&coach.focused)!=3 || coach.focused>256 || !coach.budget ||
+            model->consumed<coach.start || !load_examples(NULL,step,&coach.examples,examples)) goto end;
+        unsigned found=0;
+        for (int i=0;i<coach.examples.count && found<coach.focused;i++)
+            if (coach.examples.rows[i].first) coach.opening[found++]=i;
+        if (found!=coach.focused) goto end;
+    }
     printf("-1 {\"type\":\"ready\",\"consumed\":%u,\"updates\":%u}\n", model->consumed, model->updates);
     fflush(stdout);
     while (fgets(line, sizeof(line), stdin)) {
@@ -94,6 +111,9 @@ static int serve(Trial *model, Identity *id, int slots) {
             a->pending = -1;
             a->rng = a->data.actor_seed = seed;
             printf("%d {\"type\":\"ready\"}\n", i);
+        } else if (sscanf(line,"continuation %d %u",&i,&seed)==2) {
+            if (i<0 || i>=slots || !seed || actors[i].pending>=0 || !actors[i].rng || actors[i].done) break;
+            actors[i].rng=seed;
         } else if (sscanf(line, "update %d %d", &count, &limit) == 2) {
             Trajectory *batch[LANES];
             if (temperature != 1 || count < 1 || count > slots || limit < 1) break;
@@ -104,13 +124,13 @@ static int serve(Trial *model, Identity *id, int slots) {
             }
             double start = wall_time(), kl = 0, gpu = device_seconds();
             unsigned before = model->consumed;
-            if (!batch_update(model, batch, count, limit, &kl)) {
+            if (!batch_update(model, batch, count, limit, &kl, examples ? &coach : NULL)) {
                 fprintf(stderr, "batch rejected kl %.9g\n", kl);
                 break;
             }
             printf("-1 {\"type\":\"update\",\"accepted\":%u,\"consumed\":%u,\"updates\":%u,"
-                   "\"kl\":%.12g,\"seconds\":%.9f,\"gpu\":%.9f}\n", model->consumed - before,
-                   model->consumed, model->updates, kl, wall_time() - start, device_seconds() - gpu);
+                   "\"imitation_weight\":%.8g,\"kl\":%.12g,\"seconds\":%.9f,\"gpu\":%.9f}\n", model->consumed - before,
+                   model->consumed, model->updates, coach.weight, kl, wall_time() - start, device_seconds() - gpu);
             for (i = 0; i < count; i++) actors[i].rng = actors[i].done = 0;
         } else if (!strncmp(line, "save ", 5)) {
             if (!device_sync(model) || !save_trial(model, line + 5, id->contract)) break;
@@ -122,6 +142,7 @@ static int serve(Trial *model, Identity *id, int slots) {
         fflush(stdout);
     }
 end:
+    free(coach.examples.rows);
     free(step);
     free(actors);
     return clean;

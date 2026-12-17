@@ -62,7 +62,7 @@ async function train(plan, parent, lane) {
             if (match?.model && historyHash !== match.model.sha256) {
                 if (history) await history.close();
                 await verify(match.model);
-                history = new Resident(match.model, config.batch, 'cpu');
+                history = new Resident(match.model, config.batch, 'cpu', null, {executable:plan.options?.executable});
                 const ready = await history.receive(-1, 'ready');
                 if (ready.consumed !== match.model.decisions || ready.updates !== match.model.updates)
                     throw Error('historical checkpoint cursor mismatch');
@@ -80,7 +80,7 @@ async function train(plan, parent, lane) {
             state.index += config.batch;
             const row = {decisions: update.accepted, games: config.batch, collection: batch.collection,
                 inference: batch.inference, update: update.seconds, gpu: update.gpu, kl: update.kl, wait,
-                history: match?.model?.sha256, outcomes: batch.games.map(g => [g.opponent, g.result.reward, g.decisions]),
+                imitationWeight:update.imitation_weight, history: match?.model?.sha256, outcomes: batch.games.map(g => [g.opponent, g.result.reward, g.decisions]),
                 device: lane.uuid ?? 'cpu'};
             state.rows.push(row);
             if (state.batches % config.snapshotBatches && consumed < goal) continue;

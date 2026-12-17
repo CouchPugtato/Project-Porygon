@@ -390,6 +390,52 @@ static void actions_test(int variant) {
     trial_free(&m);
 }
 
+static void native_mechanics(void) {
+    CHECK(public_level("Pikachu, L83, M")==83 && public_level("Pikachu, F")==100);
+    CHECK(!public_level("Pikachu, L600") && !public_level(NULL));
+    Decision d=fixture();
+    int levels[6]={0};
+    strcpy(d.request.raw_json,"{\"side\":{\"pokemon\":[{\"details\":\"Pikachu, L81\"},{\"details\":\"Lapras, L78, M\"}]}}");
+    request_levels(&d.request,levels);
+    CHECK(levels[0]==81 && levels[1]==78);
+    d.obs.weather_id=0;
+    d.obs.self_team[0]=known("charizard",1);
+    d.obs.self_team[1]=known("lapras",2);
+    d.obs.opp_team[0]=known("snorlax",1);
+    d.obs.opp_team[1]=known("gyarados",2);
+    for (int i=0;i<2;i++) d.obs.self_team[i].level=d.obs.opp_team[i].level=80;
+    d.request.active_team_idx_known[0]=1;
+    d.request.active[0].move_id[0]=move_id_from_name("flamethrower");
+    d.request.side_stats_spa[0]=145;
+    d.request.side_stats_spe[0]=190;
+    Trial m={0};
+    CHECK(trial_create(&m,ENTITY_GRU,43,1) && trial_extend(&m,3));
+    CHECK(trial_extend(&m,4) && trial_forward(&m,&d,zero,a));
+    const float *x=a->candidates.row[30].x;
+    float damage=x[DAMAGE];
+    CHECK(damage>0 && x[SPEED_EDGE]>0);
+    d.obs.weather_id=2;
+    d.obs.trick_room=1;
+    d.obs.opp_side.light_screen=1;
+    CHECK(trial_forward(&m,&d,zero,a));
+    CHECK(fabs(x[DAMAGE]*3-damage)<0.0001 && x[SPEED_EDGE]<0);
+    d.obs.opp_team[0].level=55;
+    CHECK(trial_forward(&m,&d,zero,a) && x[DAMAGE]*3>damage);
+    d.obs.opp_team[0].item_id=item_id_from_name("assaultvest");
+    d.obs.opp_team[0].item_known_mode=0;
+    prepare_actions(&b->candidates,candidate_weights(&m,m.w),4,a->hidden,&d);
+    CHECK(!memcmp(a->candidates.row,b->candidates.row,sizeof(a->candidates.row)));
+    BattleWeights *w=(BattleWeights *)candidate_weights(&m,m.w);
+    w->bonus[ORDER]=0.2f;
+    float dh[MEMORY]={0};
+    objective(&m,&d);
+    trial_backward(&m,b,&d,dh,-1,-0.12,0.31);
+    trial_backward(&m,a,&d,dh,0,0,0);
+    difference(&m,&d,w->bonus,BATTLE_FEATURES,"battle features");
+    permutation(&m,d);
+    trial_free(&m);
+}
+
 int main(void) {
     CHECK(id_tables_init());
     a = calloc(1, sizeof(Step));
@@ -399,6 +445,7 @@ int main(void) {
     learn(FLAT_GRU);
     recovery();
     temperatures();
+    native_mechanics();
     for (int i=1;i<=3;i++) actions_test(i);
     free(a);
     free(b);

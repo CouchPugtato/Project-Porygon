@@ -775,10 +775,31 @@ int parsed_request_switch_target_legal(
         return 0;
     }
     if (req->revival_switch[slot]) {
-        /* Revival Blessing may select a fainted partner still in an active
-         * position; Showdown's ordinary switch restriction does not apply. */
+        // revival can target a fainted active partner
         return req->switch_fainted[team_index] ? 1 : 0;
     }
     return !req->switch_active[team_index] &&
         req->switch_available[team_index] && !req->switch_fainted[team_index];
+}
+
+int public_level(const char *details) {
+    if (!details || !*details) return 0;
+    const char *p = strstr(details,", L");
+    if (!p) return 100;
+    char *end;
+    long level = strtol(p+3,&end,10);
+    return level >= 1 && level <= 100 && (!*end || *end == ',') ? (int)level : 0;
+}
+
+// keep the serialized request layout unchanged
+void request_levels(const ParsedRequest *req, int levels[PARSED_REQUEST_TEAM_SIZE]) {
+    const char *list = find_after_key(req->raw_json,"pokemon");
+    if (!list || !(list = strchr(list,'['))) return;
+    const char *p = next_top_level_object_in_array(list,NULL);
+    for (int i=0;p && i<PARSED_REQUEST_TEAM_SIZE;i++) {
+        char member[4096], details[128];
+        if (!extract_json_object(p,member,sizeof(member))) return;
+        if (parse_json_string_field(member,"details",details,sizeof(details))) levels[i]=public_level(details);
+        p = next_top_level_object_in_array(list,p+strlen(member));
+    }
 }

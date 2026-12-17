@@ -66,6 +66,8 @@ typedef struct {
     uint8_t active_slot;
     uint8_t fainted;
     uint8_t revealed;
+    uint8_t level;
+    uint8_t roster_slot;
 
     float hp_frac;
 

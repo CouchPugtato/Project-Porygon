@@ -93,6 +93,8 @@ typedef struct {
     char raw_json[PARSED_REQUEST_MAX_JSON];
 } ParsedRequest;
 
+int public_level(const char *details);
+void request_levels(const ParsedRequest *req, int levels[PARSED_REQUEST_TEAM_SIZE]);
 void parsed_request_init(ParsedRequest* req);
 int parse_request_payload(ParsedRequest* req, const char* json, int request_id, int is_doubles);
 int parsed_request_slot_needs_choice(const ParsedRequest* req, int slot);

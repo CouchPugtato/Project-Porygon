@@ -13,10 +13,12 @@ CandidateWeights *candidate_weights(const Trial *m, Weights *w) {
 // preserve the parent weights and optimizer moments during expansion
 int trial_extend(Trial *m, int variant) {
     if (variant == m->variant) return 1;
-    if (m->family != ENTITY_GRU || m->variant || variant < 1 || variant > 3 || !m->w) return 0;
+    if (m->family != ENTITY_GRU || (m->variant && !(m->variant == 3 && variant == 4)) || variant < 1 || variant > 4 || !m->w) return 0;
     Weights **parts[] = {&m->w,&m->grad,&m->first,&m->second};
     Weights *next[4] = {0};
-    size_t bytes = m->bytes + sizeof(CandidateWeights);
+    size_t bytes = m->bytes + (variant == 4 ? sizeof(BattleWeights) : sizeof(CandidateWeights));
+    int warm = m->variant == 3;
+    if (warm) bytes -= sizeof(CandidateWeights);
     for (int i = 0; i < 4; i++) {
         if (!*parts[i]) continue;
         next[i] = calloc(1,bytes);
@@ -32,7 +34,7 @@ int trial_extend(Trial *m, int variant) {
     }
     m->variant = variant;
     m->bytes = bytes;
-    if (variant >= 2) {
+    if (!warm && variant >= 2) {
         CandidateWeights *w = candidate_weights(m,m->w);
         unsigned seed = m->seed;
         initialize_matrix(*w->project,FEATURES,ACTION_WIDTH,&seed);
@@ -160,7 +162,7 @@ int trial_forward(const Trial *m, const Decision *d, const float *previous, Step
         return 0;
     if (m->family == ENTITY_GRU) {
         entity_tokens(&s->tape.entity.tokens, &d->obs, raw);
-        if (m->variant == 3) canonical_moves(&s->tape.entity.tokens);
+        if (m->variant >= 3) canonical_moves(&s->tape.entity.tokens);
         encoder_forward(p, &s->tape.entity, s->x);
     } else
         flat_forward(p, s);
@@ -181,8 +183,7 @@ int trial_forward(const Trial *m, const Decision *d, const float *previous, Step
             return 0;
     }
     if (m->variant) {
-        candidates_prepare(&s->candidates,candidate_weights(m,w),m->variant >= 2,s->hidden,d);
-        s->candidates.standalone = m->variant == 3;
+        prepare_actions(&s->candidates,candidate_weights(m,w),m->variant,s->hidden,d);
     }
     return decode_actions(&w->decoder,s->hidden,d,&s->policy,m->variant ? &s->candidates : NULL);
 }

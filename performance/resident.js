@@ -4,7 +4,7 @@ const path = require('node:path');
 const {spawn} = require('node:child_process');
 const readline = require('node:readline');
 const {once} = require('node:events');
-const {AgentProcess,inferenceSeed} = require('../tools/counterfactual_rollout');
+const {AgentProcess,inferenceSeed,verifiedChoiceDisclosure} = require('../tools/counterfactual_rollout');
 const {playGame} = require('../tools/tactical_teacher_smoke');
 const {task} = require('../tools/entity_trial');
 const {actions} = require('../tools/entity_scale');
@@ -20,6 +20,15 @@ class Resident {
     constructor(model, slots, mode, uuid, options = {}) {
         if (!['cpu','cuda','mixed'].includes(mode) || (mode !== 'cpu' && !uuid)) throw Error('invalid backend');
         const env = {...process.env, OMP_NUM_THREADS: String(slots), OMP_WAIT_POLICY: 'PASSIVE'};
+        delete env.PORYGON_COACH_FILE;
+        delete env.PORYGON_COACH_SPAN;
+        if (options.coach) {
+            const {file,start,budget}=options.coach;
+            if (mode!=='cpu' || !file || !Number.isSafeInteger(start) || start<0 ||
+                !Number.isSafeInteger(budget) || budget<1) throw Error('invalid imitation schedule');
+            env.PORYGON_COACH_FILE=file;
+            env.PORYGON_COACH_SPAN=start+' '+budget+' '+(options.coach.focused??0);
+        }
         if (uuid) env.CUDA_VISIBLE_DEVICES = uuid;
         this.audit = options.audit;
         this.mixInference = options.mixInference;
@@ -86,6 +95,10 @@ class Resident {
                 if (ended && payload.type === 'event') return;
                 if (ended) throw Error('unexpected message after battle end ' + payload.type);
                 if (payload.type === 'battle_end') ended = true;
+                if (trace && payload.type==='decision_rejected') {
+                    const index=trace.findLastIndex(row=>row.type==='request' && row.request_id===payload.request_id);
+                    if (index>=0) trace.splice(index,1);
+                }
                 if (trace && (payload.type === 'request' || payload.type === 'decision_accepted' ||
                     (this.audit && payload.type === 'event'))) trace.push(payload);
                 this.send(slot + ' ' + JSON.stringify(payload));
@@ -100,27 +113,27 @@ class Resident {
         };
     }
     async game(slot, teams, split, seed, index, opponent, history, assigned) {
-        const pair = assigned ? [...assigned] : matchup(split, index);
-        if (index % 2) pair.reverse();
+        const pair = teams === null ? null : assigned ? [...assigned] : matchup(split, index);
+        if (pair && index % 2) pair.reverse();
         const trace = [];
         let episode;
-        const game = await playGame(sim, {seed, format: task.format, tactical_teacher: false,
+        const game = await playGame(sim, {seed, format: pair ? task.format : 'gen9randomdoublesbattle', tactical_teacher: false,
             battle_timeout_seconds: 60}, index, {
-            opponent, matchedTeams: true, teams: pair.map(i => sim.Teams.pack(teams[i])),
+            opponent, matchedTeams: true, teams: pair?.map(i => sim.Teams.pack(teams[i])),
             agentFactory: (_, seeds, side) => [0,1].map(i => {
                 if (i === side) {
                     const rng = this.mixInference ? pairedSeed(seed,index) : seeds.inference[i];
                     return this.player(slot, rng, trace, msg => {episode = msg;});
                 }
                 if (opponent === 'random') return null;
-                if (opponent === 'historical') return history.player(slot, seeds.inference[i]);
+                if (opponent === 'historical') return history.player(slot, pair ? seeds.inference[i] : inferenceSeed(seed,Math.floor(index/2),1)||1);
                 if (opponent !== 'tactical') throw Error('unknown opponent');
                 return new AgentProcess(teacher, seeds.inference[i], null, 1, true);
             }),
         });
-        if (game.status !== 'completed' || game.choice_rejections.length || !episode?.decisions ||
+        if (game.status !== 'completed' || game.choice_rejections.some(r=>pair || !verifiedChoiceDisclosure(r)) || !episode?.decisions ||
             trace.filter(row => row.type === 'decision_accepted').length !== episode.decisions)
-            throw Error(game.error || game.cleanup_error || 'invalid game ' + index);
+            throw Error(game.error || game.cleanup_error || 'invalid game ' + index + ' ' + JSON.stringify(game.choice_rejections));
         return {...game, teams: pair, opponent, seed, decisions: episode.decisions, inference: episode.kernel_seconds,
             actions: actions(trace, episode.decisions), audit: this.audit?.(trace)};
     }

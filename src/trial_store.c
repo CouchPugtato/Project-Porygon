@@ -66,7 +66,7 @@ int load_trial(Trial *m, const char *path, Identity *id, int training) {
     Layout header = {0}, expected = layout;
     int ok = fread(&header, sizeof(header), 1, file) == 1 && fread(id, sizeof(*id), 1, file) == 1;
     expected.decoder = header.decoder;
-    ok = ok && header.decoder >= 1 && header.decoder <= 4 &&
+    ok = ok && header.decoder >= 1 && header.decoder <= 5 &&
              !id->contract[64] && !memcmp(&header, &expected, offsetof(Layout, bytes)) &&
              trial_allocate(m, id->family, id->seed, 1);
     if (ok) {

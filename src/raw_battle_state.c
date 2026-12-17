@@ -108,9 +108,7 @@ void raw_pokemon_refresh_effective_state(RawPokemon* pokemon) {
     if (!pokemon) {
         return;
     }
-    /* Invariant: base->effective refresh owns only non-transformed state.
-       Transformed effective state must be maintained by the transform-specific
-       paths and must not be rebuilt from base fields. */
+    // preserve transformed fields until the transformation ends
     if (pokemon->transformed) {
         return;
     }
@@ -654,6 +652,8 @@ int raw_battle_state_update_from_request(RawBattleState* state, const ParsedRequ
         state->self_team[i].trapped = 0;
         state->self_team[i].maybe_trapped = 0;
     }
+    int levels[RAW_TEAM_SIZE] = {0};
+    request_levels(req,levels);
     for (i = 0; i < RAW_TEAM_SIZE; ++i) {
         RawPokemon* pokemon;
         int resolved_index = -1;
@@ -669,6 +669,7 @@ int raw_battle_state_update_from_request(RawBattleState* state, const ParsedRequ
         pokemon->known = 1;
         pokemon->revealed = 1;
         pokemon->self_request_roster_index = i;
+        if (levels[i]) pokemon->level = levels[i];
         pokemon->fainted = req->switch_fainted[i];
         if (req->switch_fainted[i]) {
             clear_on_switch(pokemon);

@@ -15,7 +15,19 @@ typedef struct {
     float score[ACTION_WIDTH], partner[ACTION_WIDTH];
 } CandidateWeights;
 
+enum BattleFeature {
+    KO_CHANCE, EARLY_KO, ORDER, SPREAD_DAMAGE, FRIEND_HIT, SWITCH_COST, HEALTH_RISK,
+    DEFENSIVE_TERA, REPEAT_PROTECT, UNDER_PRESSURE, FREE_SETUP, ALLY_ATTACK, PRIORITY_BLOCK,
+    SUPPORT_ATTACK, SPREAD_PROTECTED, DOUBLE_PROTECT, BATTLE_FEATURES
+};
+
 typedef struct {
+    CandidateWeights shared;
+    float bonus[BATTLE_FEATURES];
+} BattleWeights;
+
+typedef struct {
+    float bonus[BATTLE_FEATURES];
     float x[FEATURES], z[ACTION_WIDTH];
     double score;
 } Candidate;
@@ -23,7 +35,7 @@ typedef struct {
 typedef struct {
     Candidate row[ROWS];
     const CandidateWeights *weights;
-    int nonlinear, standalone;
+    int nonlinear, standalone, mechanics;
 } CandidateTape;
 
 typedef struct {
@@ -36,6 +48,8 @@ int decode_actions(const Decoder *decoder, const float *hidden, const Decision *
 void actions_backward(const Decoder *decoder, Decoder *grad, const float *hidden, float *dh,
                       const Decision *d, const Policy *p, double dl, double de, double dv,
                       const CandidateTape *t, CandidateWeights *dw);
+void prepare_actions(CandidateTape *t, const CandidateWeights *w, int variant,
+                     const float *hidden, const Decision *d);
 void candidates_prepare(CandidateTape *t, const CandidateWeights *w, int nonlinear,
                         const float *hidden, const Decision *d);
 double candidate_score(const CandidateTape *t, int a, int b, int target);

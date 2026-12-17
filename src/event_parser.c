@@ -210,8 +210,7 @@ static RawPokemon* fallback_pokemon_for_ident(RawBattleState* state, const char*
     if (pokemon) {
         return pokemon;
     }
-    /* Fail closed for non-switch identity ambiguity. Creating a fresh object here
-       can fork one logical Pokemon into multiple tracked objects. */
+    // avoid duplicate identities on ambiguous events
     return NULL;
 }
 
@@ -477,8 +476,7 @@ static void handle_weather(RawBattleState* state, const char* value) {
     else if (strncmp(value, "Snow", 4) == 0) state->weather_id = 4;
     else state->weather_id = 0;
     if (state->weather_id) {
-        /* Public protocol usually tells us weather start/clear but not whether an
-           extender is in play, so remaining turns are tracked as inferred. */
+        // weather extension hidden until revealed
         tracked_int_set_inferred(&state->weather_turns_remaining, 5);
     } else {
         tracked_int_set_unknown(&state->weather_turns_remaining);
@@ -486,9 +484,10 @@ static void handle_weather(RawBattleState* state, const char* value) {
 }
 
 static void handle_field_start(RawBattleState* state, const char* value) {
+    if (!strncmp(value,"move: ",6) && strstr(value,"Terrain")) value += 6;
     if (strncmp(value, "Electric Terrain", 16) == 0) {
         state->terrain_id = 1;
-        /* Terrain duration is an inferred estimate unless separately proven. */
+        // estimated terrain duration
         tracked_int_set_inferred(&state->terrain_turns_remaining, 5);
     } else if (strncmp(value, "Grassy Terrain", 14) == 0) {
         state->terrain_id = 2;
@@ -515,6 +514,7 @@ static void handle_field_start(RawBattleState* state, const char* value) {
 }
 
 static void handle_field_end(RawBattleState* state, const char* value) {
+    if (!strncmp(value,"move: ",6) && strstr(value,"Terrain")) value += 6;
     if (strncmp(value, "Electric Terrain", 16) == 0 ||
         strncmp(value, "Grassy Terrain", 14) == 0 ||
         strncmp(value, "Misty Terrain", 13) == 0 ||
@@ -578,6 +578,7 @@ static void handle_switch_like(RawBattleState* state, const char* ident, const c
     if (!pokemon) return;
     clear_existing_active_slot(state, ident);
     clear_on_switch_local(pokemon);
+    pokemon->level = public_level(details);
     tracked_int_promote_confirmed(&pokemon->species_id, species_id);
     raw_pokemon_refresh_types(pokemon);
     raw_pokemon_refresh_effective_state(pokemon);

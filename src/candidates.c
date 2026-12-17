@@ -1,4 +1,4 @@
-#include "candidates.h"
+#include "battle_features.h"
 #include "tactical_scoring.h"
 #include <math.h>
 #include <string.h>
@@ -131,17 +131,30 @@ static void describe(CandidateTape *t, const Decision *d, int a) {
 
 void candidates_prepare(CandidateTape *t, const CandidateWeights *w, int nonlinear,
                         const float *hidden, const Decision *d) {
+    prepare_actions(t,w,nonlinear?2:1,hidden,d);
+}
+
+void prepare_actions(CandidateTape *t, const CandidateWeights *w, int variant,
+                     const float *hidden, const Decision *d) {
+    int nonlinear = variant >= 2;
     memset(t,0,sizeof(*t));
+    t->standalone = variant >= 3;
+    t->mechanics = variant == 4;
     t->weights = w;
     t->nonlinear = nonlinear;
     for (int i = 0; i < 28; i++)
-        if (d->obs.legal_mask[i]) describe(t,d,i);
+        if (d->obs.legal_mask[i]) {
+            describe(t,d,i);
+            if (t->mechanics) battle_features(t,d,i);
+        }
     float state[ACTION_WIDTH] = {0};
     if (nonlinear) linear(hidden,*w->state,state,MEMORY,ACTION_WIDTH);
     for (int i = 0; i < ROWS; i++) {
         Candidate *c = t->row+i;
         if (!c->x[MOVE] && !c->x[SWITCH]) continue;
         for (int j = 0; j < FEATURES; j++) c->score += c->x[j] * w->direct[j];
+        if (t->mechanics)
+            for (int j=0;j<BATTLE_FEATURES;j++) c->score+=c->bonus[j]*((const BattleWeights *)w)->bonus[j];
         if (!nonlinear) continue;
         linear(c->x,*w->project,c->z,FEATURES,ACTION_WIDTH);
         for (int j = 0; j < ACTION_WIDTH; j++) {
@@ -159,6 +172,8 @@ double candidate_score(const CandidateTape *t, int a, int b, int target) {
     if (a >= 0 && b >= 0 && t->nonlinear)
         for (int j = 0; j < ACTION_WIDTH; j++)
             score += t->weights->partner[j] * t->row[a].z[j] * t->row[b].z[j];
+    if (t->mechanics && a>=0 && b>=0 && target<0)
+        score+=cooperation(t->row+a,t->row+b,((const BattleWeights *)t->weights)->bonus,NULL,0);
     return score;
 }
 
@@ -167,6 +182,9 @@ void candidate_gradient(const CandidateTape *t, CandidateGradient *g, int a, int
     if (a >= 0) g->score[a] += delta;
     if (target < 0 && b >= 0) g->score[b] += delta;
     if (a < 0 || b < 0 || !t->nonlinear) return;
+    if (t->mechanics && target<0)
+        cooperation(t->row+a,t->row+b,((const BattleWeights *)t->weights)->bonus,
+                    ((BattleWeights *)g->weights)->bonus,delta);
     for (int j = 0; j < ACTION_WIDTH; j++) {
         g->weights->partner[j] += delta * t->row[a].z[j] * t->row[b].z[j];
         g->z[a][j] += delta * t->weights->partner[j] * t->row[b].z[j];
@@ -181,6 +199,8 @@ void candidates_finish(const CandidateTape *t, CandidateGradient *g, const float
         const Candidate *c = t->row+i;
         if (!c->x[MOVE] && !c->x[SWITCH]) continue;
         for (int k = 0; k < FEATURES; k++) dw->direct[k] += g->score[i] * c->x[k];
+        if (t->mechanics)
+            for (int k=0;k<BATTLE_FEATURES;k++) ((BattleWeights *)dw)->bonus[k]+=g->score[i]*c->bonus[k];
         if (!t->nonlinear) continue;
         for (int j = 0; j < ACTION_WIDTH; j++) {
             dw->score[j] += g->score[i] * c->z[j];

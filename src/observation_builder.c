@@ -42,6 +42,8 @@ static void copy_side(ObsSide* out, const RawSideState* in) {
 
 static void copy_pokemon(ObsPokemon* out, const RawPokemon* in) {
     int i;
+    out->level = (uint8_t)in->level;
+    out->roster_slot = (uint8_t)(in->self_request_roster_index+1);
     out->known = (unsigned char)in->known;
     out->active = (unsigned char)in->active;
     out->active_slot = (unsigned char)(in->active && in->active_slot >= 1 && in->active_slot <= 2
@@ -120,9 +122,7 @@ void observation_from_raw_state(
     observation_init(out);
     out->weather_id = state->weather_id;
     out->terrain_id = state->terrain_id;
-    /* Weather/terrain remaining turns are only surfaced numerically when
-       confirmed. Inferred counters stay visible through knowledge mode but do
-       not masquerade as exact truth in model features. */
+    // inferred durations exposed only through knowledge flags
     out->weather_turns = counter_value_for_observation(&state->weather_turns_remaining);
     out->weather_turns_known_mode = knowledge_to_mode(state->weather_turns_remaining.knowledge);
     out->terrain_turns = counter_value_for_observation(&state->terrain_turns_remaining);

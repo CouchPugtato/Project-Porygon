@@ -9,9 +9,9 @@
 #define RAW_IDENT_LEN 32
 
 typedef struct {
-    /* Base identity/request-visible state. This must never be mutated by temporary
-       battle-only effects like Transform. */
+    // request identity retained during temporary transformations
     int known;
+    int level;
     int active;
     int active_slot;
     int revealed;
@@ -23,8 +23,7 @@ typedef struct {
     TrackedInt tera_type_id;
     TrackedInt type1_id;
     TrackedInt type2_id;
-    /* Effective battle state. This is what the model sees and may diverge from
-       base state during temporary effects like Transform or Terastallization. */
+    // current identity after transformations
     TrackedInt effective_species_id;
     TrackedInt effective_type1_id;
     TrackedInt effective_type2_id;
@@ -139,8 +138,7 @@ typedef struct {
     RawSideState opp_side;
 
     int weather_id;
-    /* Remaining turn counters for weather/terrain are inferred estimates from
-       public protocol starts and ends, not exact hidden-info reconstruction. */
+    // estimated durations from public events
     TrackedInt weather_turns_remaining;
     int terrain_id;
     TrackedInt terrain_turns_remaining;

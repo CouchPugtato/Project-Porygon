@@ -1,5 +1,5 @@
 #pragma once
-#include "trial_store.h"
+#include "teacher_replay.h"
 
 enum { LANES = 4 };
 
@@ -9,7 +9,14 @@ typedef struct {
     int rows;
 } Projection;
 
-int batch_update(Trial *model, Trajectory **episodes, int count, int limit, double *kl);
+typedef struct {
+    Dataset examples;
+    unsigned start, budget, focused;
+    int opening[256];
+    double weight;
+} Coaching;
+
+int batch_update(Trial *model, Trajectory **episodes, int count, int limit, double *kl, Coaching *coach);
 int device_open(const char *path, int mixed);
 int device_active(void);
 int device_adam(Trial *model, int count);

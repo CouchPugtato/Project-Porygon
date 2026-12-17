@@ -174,9 +174,11 @@ add_library(entity_trial_core STATIC
     src/entity_encoder.c
     src/trial_policy.c
     src/candidates.c
+    src/battle_features.c
     src/tactical_scoring.c
     src/trial_model.c
     src/trial_store.c
+    src/teacher_replay.c
     src/observation.c
     src/observation_builder.c
     src/action_mapper.c

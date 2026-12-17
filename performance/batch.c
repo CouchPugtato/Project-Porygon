@@ -33,7 +33,7 @@ void decoder_gradient(const float *x, const float *w, const float *dy, float *dw
     }
 }
 
-static int replay(Lane *lane, int before) {
+static int final_distance(Lane *lane) {
     float hidden[MEMORY] = {0};
     Step *step = lane->steps;
     lane->kl = 0;
@@ -43,15 +43,13 @@ static int replay(Lane *lane, int before) {
         memcpy(hidden, step->hidden, sizeof(hidden));
         double lp = likelihood(&step->policy, d);
         if (!isfinite(lp) || !isfinite(d->logp) || !isfinite(d->value)) return 0;
-        if (before) {
-            if (fabs(lp - d->logp) > 1e-6 || fabs(step->policy.value - d->value) > 1e-6) return 0;
-            lane->old[i] = step->policy;
-        } else lane->kl += policy_distance(lane->old + i, &step->policy);
+        lane->kl += policy_distance(lane->old + i, &step->policy);
     }
     return isfinite(lane->kl);
 }
 
-static int accumulate(Lane *lane) {
+static int accumulate(Lane *lane, int epoch) {
+    lane->kl = 0;
     float hidden[MEMORY] = {0};
     Decision *data = lane->episode->steps;
     for (int start = 0; start < lane->accepted; start += WINDOW) {
@@ -61,6 +59,14 @@ static int accumulate(Lane *lane) {
             Step *step = lane->steps + j;
             if (!trial_forward(&lane->model, data + start + j, hidden, step)) return 0;
             memcpy(hidden, step->hidden, sizeof(hidden));
+            // reuse the forward pass already needed for backpropagation
+            int i=start+j;
+            if (!epoch) {
+                double lp=likelihood(&step->policy,data+i);
+                if (!isfinite(lp) || !isfinite(data[i].logp) || !isfinite(data[i].value) ||
+                    fabs(lp-data[i].logp)>1e-6 || fabs(step->policy.value-data[i].value)>1e-6) return 0;
+                lane->old[i]=step->policy;
+            } else lane->kl+=policy_distance(lane->old+i,&step->policy);
         }
         float dh[MEMORY] = {0};
         for (int j = n - 1; j >= 0; j--) {
@@ -76,9 +82,33 @@ static int accumulate(Lane *lane) {
     return 1;
 }
 
-int batch_update(Trial *m, Trajectory **episodes, int count, int limit, double *kl) {
+// replay a single public example from its own episode boundary
+// the same optimizer update combines its gradient with the current rollout
+static int assist(Trial *m, Coaching *coach, Step *step, int total) {
+    unsigned rng = m->seed ^ ((m->updates+1u)*2654435761u);
+    int index = trial_random(&rng) % coach->examples.count;
+    // cap the influence of small search collections
+    unsigned interval=coach->focused<16 ? 32 : coach->focused<64 ? 12 : 4;
+    if (coach->focused && m->updates%interval==0) index=coach->opening[trial_random(&rng)%coach->focused];
+    Example *rows = coach->examples.rows;
+    int begin = index;
+    while (begin>0 && !rows[begin].first) begin--;
+    float hidden[MEMORY]={0}, dh[MEMORY]={0};
+    for (int i=begin;i<=index;i++) {
+        if (!trial_forward(m,&rows[i].decision,hidden,step)) return 0;
+        memcpy(hidden,step->hidden,sizeof(hidden));
+    }
+    double progress = (double)(m->consumed-coach->start)/coach->budget;
+    coach->weight = 0.02+0.13*(1-fmin(1,progress));
+    if (!isfinite(likelihood(&step->policy,&rows[index].decision))) return 0;
+    trial_backward(m,step,&rows[index].decision,dh,-coach->weight*total,0,0);
+    return 1;
+}
+
+int batch_update(Trial *m, Trajectory **episodes, int count, int limit, double *kl, Coaching *coach) {
     if (count < 1 || count > LANES || limit < 1 || !m->grad) return 0;
-    if (count == 1 && !device_active()) {
+    if (coach && (!coach->examples.count || !coach->budget || m->consumed<coach->start || device_active())) return 0;
+    if (!coach && count == 1 && !device_active()) {
         Trajectory *t = episodes[0];
         return trial_update(m, t->steps, t->count, limit < t->count ? limit : t->count, t->reward, kl);
     }
@@ -112,18 +142,25 @@ int batch_update(Trial *m, Trajectory **episodes, int count, int limit, double *
             memset(l->model.grad, 0, m->bytes);
             projection = records ? records + i : NULL;
             if (projection) projection->rows = 0;
-            valid &= (epoch || replay(l, 1)) && accumulate(l);
+            valid &= accumulate(l,epoch);
             projection = NULL;
         }
         if (!valid) goto done;
+        if (epoch) {
+            double interim=0;
+            for (int i=0;i<used;i++) interim+=lanes[i].kl/total;
+            if (!isfinite(interim) || interim>0.05) goto done;
+        }
         // stable reduction order across worker counts
         for (int i = 0; i < used; i++)
             for (size_t j = 0; j < m->bytes / sizeof(float); j++)
                 ((float *)m->grad)[j] += ((float *)lanes[i].model.grad)[j];
+        if (coach && !assist(m,coach,lanes[0].steps,total)) goto done;
         if (records && !device_project(records, used, *m->grad->decoder.weights)) goto done;
         if (!(records ? device_adam(m, total) : trial_adam(m, 0.00003f, total))) goto done;
+        if (!epoch) continue;
         #pragma omp parallel for num_threads(used) reduction(&:valid)
-        for (int i = 0; i < used; i++) valid &= replay(lanes + i, 0);
+        for (int i = 0; i < used; i++) valid &= final_distance(lanes + i);
         if (!valid) goto done;
         *kl = 0;
         for (int i = 0; i < used; i++) *kl += lanes[i].kl / total;
