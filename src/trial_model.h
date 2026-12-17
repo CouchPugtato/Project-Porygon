@@ -41,5 +41,6 @@ void trial_free(Trial *m);
 int trial_forward(const Trial *m, const Decision *d, const float *previous, Step *step);
 void trial_backward(Trial *m, const Step *step, const Decision *d, float *dh, double dl, double de,
                     double dv);
+int adam_step(float *w, float *g, float *a, float *b, size_t n, unsigned step, float rate, int count);
 int trial_adam(Trial *m, float rate, int count);
 int trial_update(Trial *m, const Decision *data, int count, int accepted, double reward, double *kl);

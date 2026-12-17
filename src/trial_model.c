@@ -215,18 +215,15 @@ void trial_backward(Trial *m, const Step *s, const Decision *d, float *dh, doubl
         flat_backward(p, gp, s, dx);
 }
 
-int trial_adam(Trial *m, float rate, int count) {
-    if (count <= 0 || !(rate > 0 && rate <= 0.01f) || !m->grad)
+int adam_step(float *w, float *g, float *a, float *b, size_t n, unsigned step, float rate, int count) {
+    if (count <= 0 || !(rate > 0 && rate <= 0.01f) || !step || !w || !g || !a || !b)
         return 0;
-    float *w = (float *)m->w, *g = (float *)m->grad, *a = (float *)m->first, *b = (float *)m->second;
-    size_t n = m->bytes / sizeof(float);
     double sum = 0;
     for (size_t i = 0; i < n; i++)
         sum += (double)g[i] * g[i];
     if (!isfinite(sum))
         return 0;
     float scale = 1 / fmax(count, sqrt(sum));
-    unsigned step = m->updates + 1;
     float s1 = 1 / (1 - pow(0.9, step)), s2 = 1 / (1 - pow(0.999, step));
     for (size_t i = 0; i < n; i++) {
         float v = g[i] * scale;
@@ -237,7 +234,14 @@ int trial_adam(Trial *m, float rate, int count) {
             return 0;
         g[i] = 0;
     }
-    m->updates = step;
+    return 1;
+}
+
+int trial_adam(Trial *m, float rate, int count) {
+    if (!adam_step((float *)m->w, (float *)m->grad, (float *)m->first, (float *)m->second,
+                   m->bytes / sizeof(float), m->updates + 1, rate, count))
+        return 0;
+    m->updates++;
     return 1;
 }
 
