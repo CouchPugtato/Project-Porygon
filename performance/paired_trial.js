@@ -31,7 +31,11 @@ async function trial(id,profiles,duels,count,opponents=['tactical','random']) {
             const state=await resume(file,digest([signature,job]),{...job,games:[]});
             if (state.games.length===count) return state;
             const seed=id*1000000+i*100000+(direct?50000:0);
-            const player=k=>start(profiles[k].models[i],profiles[k].mode,data);
+            const player=k=>{
+                const profile=profiles[k];
+                if (profile.correction) return require('./correction_player').startCorrection(profile,i,data);
+                return start(profile.models[i],profile.mode,data);
+            };
             const workers=[await player(a)];
             try {
                 if (direct) workers.push(await player(b));

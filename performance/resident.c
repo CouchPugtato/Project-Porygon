@@ -33,8 +33,8 @@ typedef struct {
 } Actor;
 
 // rank complete commands including conditional target probabilities
-static int shortlist(Actor *a, Decision *d, const Policy *p, char *json, int slot) {
-    const int limit=searching==2?SHORTLIST:12;
+static int shortlist(Actor *a, Decision *d, const Policy *p, const float *embedding, char *json, int slot) {
+    const int limit=searching>=2?SHORTLIST:12;
     int pair=d->pair, left=d->target[0], right=d->target[1];
     a->count=0;
     for (int i=0;i<PAIRS;i++) {
@@ -70,6 +70,10 @@ static int shortlist(Actor *a, Decision *d, const Policy *p, char *json, int slo
         if (!factorized_choice_to_command(&d->request,&c,o->command,sizeof(o->command))) return 0;
         printf("%s{\"action\":%d,\"action2\":%d,\"command\":\"%s\",\"logp\":%.12g}",
                k?",":"",x,y,o->command,o->logp);
+    }
+    if (searching==3) {
+        printf("],\"embedding\":[");
+        for (int i=0;i<MEMORY;i++) printf("%s%.8g",i?",":"",embedding[i]);
     }
     puts("]}");
     return 1;
@@ -122,7 +126,7 @@ static int process(Trial *model, Actor *a, Step *s, int slot, const char *line) 
         runtime_emit_action_json(json, sizeof(json), t->battle, a->pending,
                                  s->policy.slots[0] ? d->pair / 14 : -1,
                                  s->policy.slots[1] ? d->pair % 14 : -1, a->command);
-        if (searching) return shortlist(a,d,&s->policy,json,slot);
+        if (searching) return shortlist(a,d,&s->policy,s->x,json,slot);
         printf("%d %s\n", slot, json);
     } else if (msg.type == RUNTIME_MSG_TERMINAL && t->count) {
         if (!strcmp(msg.result, "win")) t->reward = 1;
@@ -160,9 +164,9 @@ static int serve(Trial *model, Identity *id, int slots) {
         if (!newline) break;
         *newline = 0;
         if (!strcmp(line, "quit")) {clean = 1; break;}
-        if (!strcmp(line,"search") || !strcmp(line,"defense")) {
+        if (!strcmp(line,"search") || !strcmp(line,"defense") || !strcmp(line,"residual")) {
             if (searching || examples) break;
-            searching=!strcmp(line,"defense")?2:1;
+            searching=!strcmp(line,"residual")?3:!strcmp(line,"defense")?2:1;
             continue;
         }
         if (sscanf(line,"pick %d %d %d",&i,&count,&limit)==3) {
