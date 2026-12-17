@@ -6,6 +6,17 @@
 #include <string.h>
 #include "timing.h"
 #include "temperature.h"
+#include "action_mapper.h"
+#include <math.h>
+
+enum { SHORTLIST = 12 };
+typedef struct {
+    int pair, left, right;
+    double logp;
+    char command[256];
+} Option;
+
+static int searching;
 
 static double temperature = 1;
 
@@ -14,10 +25,54 @@ typedef struct {
     Trajectory data;
     float hidden[MEMORY], proposed[MEMORY];
     char command[256];
+    Option options[SHORTLIST];
+    int count;
     int pending, terminal, done;
     unsigned rng;
     double inference;
 } Actor;
+
+// rank complete commands including conditional target probabilities
+static int shortlist(Actor *a, Decision *d, const Policy *p, char *json, int slot) {
+    int pair=d->pair, left=d->target[0], right=d->target[1];
+    a->count=0;
+    for (int i=0;i<PAIRS;i++) {
+        if (!isfinite(p->pairs.logp[i])) continue;
+        d->pair=i;
+        for (int l=0;l<(p->conditional[i].mask[0]?4:1);l++)
+            for (int r=0;r<(p->conditional[i].mask[1]?4:1);r++) {
+                d->target[0]=l;
+                d->target[1]=r;
+                double lp=likelihood(p,d);
+                if (!isfinite(lp)) continue;
+                int k=a->count;
+                while (k && a->options[k-1].logp<lp) k--;
+                if (k==SHORTLIST) continue;
+                if (a->count<SHORTLIST) a->count++;
+                memmove(a->options+k+1,a->options+k,(a->count-k-1)*sizeof(Option));
+                a->options[k]=(Option){i,l,r,lp,{0}};
+            }
+    }
+    d->pair=pair;
+    d->target[0]=left;
+    d->target[1]=right;
+    if (!a->count) return 0;
+    json[strlen(json)-1]=0;
+    printf("%d %s,\"logp\":%.12g,\"options\":[",slot,json,d->logp);
+    for (int k=0;k<a->count;k++) {
+        Option *o=a->options+k;
+        int x=p->slots[0]?o->pair/14:-1, y=p->slots[1]?o->pair%14:-1;
+        FactorizedActionChoice c;
+        factorized_action_choice_from_flat_actions(&c,x,y<0?-1:14+y);
+        c.slot0_target_index=o->left;
+        c.slot1_target_index=o->right;
+        if (!factorized_choice_to_command(&d->request,&c,o->command,sizeof(o->command))) return 0;
+        printf("%s{\"action\":%d,\"action2\":%d,\"command\":\"%s\",\"logp\":%.12g}",
+               k?",":"",x,y,o->command,o->logp);
+    }
+    puts("]}");
+    return 1;
+}
 
 static int process(Trial *model, Actor *a, Step *s, int slot, const char *line) {
     RuntimeMessage msg;
@@ -66,6 +121,7 @@ static int process(Trial *model, Actor *a, Step *s, int slot, const char *line) 
         runtime_emit_action_json(json, sizeof(json), t->battle, a->pending,
                                  s->policy.slots[0] ? d->pair / 14 : -1,
                                  s->policy.slots[1] ? d->pair % 14 : -1, a->command);
+        if (searching) return shortlist(a,d,&s->policy,json,slot);
         printf("%d %s\n", slot, json);
     } else if (msg.type == RUNTIME_MSG_TERMINAL && t->count) {
         if (!strcmp(msg.result, "win")) t->reward = 1;
@@ -103,6 +159,25 @@ static int serve(Trial *model, Identity *id, int slots) {
         if (!newline) break;
         *newline = 0;
         if (!strcmp(line, "quit")) {clean = 1; break;}
+        if (!strcmp(line,"search")) {
+            if (searching || examples) break;
+            searching=1;
+            continue;
+        }
+        if (sscanf(line,"pick %d %d %d",&i,&count,&limit)==3) {
+            if (!searching || i<0 || i>=slots) break;
+            Actor *a=actors+i;
+            if (!a->rng || a->pending<0 || count!=a->pending || limit<0 || limit>=a->count) break;
+            Option *o=a->options+limit;
+            strcpy(a->command,o->command);
+            Decision *d=a->data.steps+a->data.count;
+            d->pair=o->pair;
+            d->target[0]=o->left;
+            d->target[1]=o->right;
+            d->logp=o->logp;
+            a->count=0;
+            continue;
+        }
         if (sscanf(line, "begin %d %u", &i, &seed) == 2) {
             if (i < 0 || i >= slots || !seed || (actors[i].rng && !actors[i].done)) break;
             Actor *a = actors + i;
@@ -116,7 +191,7 @@ static int serve(Trial *model, Identity *id, int slots) {
             actors[i].rng=seed;
         } else if (sscanf(line, "update %d %d", &count, &limit) == 2) {
             Trajectory *batch[LANES];
-            if (temperature != 1 || count < 1 || count > slots || limit < 1) break;
+            if (searching || temperature != 1 || count < 1 || count > slots || limit < 1) break;
             for (i = 0; i < slots; i++) {
                 if (i < count && !actors[i].done) goto end;
                 if (i >= count && actors[i].rng) goto end;
@@ -133,7 +208,7 @@ static int serve(Trial *model, Identity *id, int slots) {
                    model->consumed, model->updates, coach.weight, kl, wall_time() - start, device_seconds() - gpu);
             for (i = 0; i < count; i++) actors[i].rng = actors[i].done = 0;
         } else if (!strncmp(line, "save ", 5)) {
-            if (!device_sync(model) || !save_trial(model, line + 5, id->contract)) break;
+            if (searching || !device_sync(model) || !save_trial(model, line + 5, id->contract)) break;
             puts("-1 {\"type\":\"saved\"}");
         } else if (line[0] >= '0' && line[0] < '0' + slots && line[1] == ' ') {
             i = line[0] - '0';
