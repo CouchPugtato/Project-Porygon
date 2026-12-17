@@ -33,7 +33,7 @@ typedef struct {
 } Actor;
 
 // rank complete commands including conditional target probabilities
-static int shortlist(Actor *a, Decision *d, const Policy *p, const float *embedding, char *json, int slot) {
+static int shortlist(Actor *a, Decision *d, const Policy *p, const Step *step, char *json, int slot) {
     const int limit=searching>=2?SHORTLIST:12;
     int pair=d->pair, left=d->target[0], right=d->target[1];
     a->count=0;
@@ -71,9 +71,36 @@ static int shortlist(Actor *a, Decision *d, const Policy *p, const float *embedd
         printf("%s{\"action\":%d,\"action2\":%d,\"command\":\"%s\",\"logp\":%.12g}",
                k?",":"",x,y,o->command,o->logp);
     }
-    if (searching==3) {
+    if (searching>=3) {
         printf("],\"embedding\":[");
-        for (int i=0;i<MEMORY;i++) printf("%s%.8g",i?",":"",embedding[i]);
+        for (int i=0;i<MEMORY;i++) printf("%s%.8g",i?",":"",step->x[i]);
+    }
+    if (searching==4) {
+        const EncoderTape *t=&step->tape.entity;
+        int indices[4]={t->tokens.active[0],t->tokens.active[1],-1,-1};
+        for (int i=0;i<6;i++) {
+            const ObsPokemon *p=d->obs.opp_team+i;
+            if (!p->active || p->fainted || p->active_slot<1 || p->active_slot>2) continue;
+            // the first token owned by each pokemon precedes its moves
+            for (int j=0;j<t->tokens.count;j++) if (t->tokens.rows[j].owner==6+i) {
+                indices[p->active_slot+1]=j;
+                break;
+            }
+        }
+        printf("],\"memory\":[");
+        for (int i=0;i<MEMORY;i++) printf("%s%.7g",i?",":"",step->hidden[i]);
+        printf("],\"layers\":[");
+        for (int l=0;l<=LAYERS;l++) {
+            const Row *tokens=l==LAYERS?t->output:t->blocks[l].input;
+            printf("%s[",l?",":"");
+            for (int k=0;k<4;k++) {
+                printf("%s[",k?",":"");
+                for (int j=0;j<WIDTH;j++)
+                    printf("%s%.6g",j?",":"",indices[k]<0?0.0:tokens[indices[k]][j]);
+                printf("]");
+            }
+            printf("]");
+        }
     }
     puts("]}");
     return 1;
@@ -126,7 +153,7 @@ static int process(Trial *model, Actor *a, Step *s, int slot, const char *line) 
         runtime_emit_action_json(json, sizeof(json), t->battle, a->pending,
                                  s->policy.slots[0] ? d->pair / 14 : -1,
                                  s->policy.slots[1] ? d->pair % 14 : -1, a->command);
-        if (searching) return shortlist(a,d,&s->policy,s->x,json,slot);
+        if (searching) return shortlist(a,d,&s->policy,s,json,slot);
         printf("%d %s\n", slot, json);
     } else if (msg.type == RUNTIME_MSG_TERMINAL && t->count) {
         if (!strcmp(msg.result, "win")) t->reward = 1;
@@ -164,9 +191,9 @@ static int serve(Trial *model, Identity *id, int slots) {
         if (!newline) break;
         *newline = 0;
         if (!strcmp(line, "quit")) {clean = 1; break;}
-        if (!strcmp(line,"search") || !strcmp(line,"defense") || !strcmp(line,"residual")) {
+        if (!strcmp(line,"search") || !strcmp(line,"defense") || !strcmp(line,"residual") || !strcmp(line,"relations")) {
             if (searching || examples) break;
-            searching=!strcmp(line,"residual")?3:!strcmp(line,"defense")?2:1;
+            searching=!strcmp(line,"relations")?4:!strcmp(line,"residual")?3:!strcmp(line,"defense")?2:1;
             continue;
         }
         if (sscanf(line,"pick %d %d %d",&i,&count,&limit)==3) {

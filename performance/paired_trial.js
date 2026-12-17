@@ -33,6 +33,7 @@ async function trial(id,profiles,duels,count,opponents=['tactical','random']) {
             const seed=id*1000000+i*100000+(direct?50000:0);
             const player=k=>{
                 const profile=profiles[k];
+                if (profile.relation) return require('./relation_player').startRelation(profile,i,data);
                 if (profile.correction) return require('./correction_player').startCorrection(profile,i,data);
                 return start(profile.models[i],profile.mode,data);
             };
