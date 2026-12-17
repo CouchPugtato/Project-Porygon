@@ -67,7 +67,7 @@ function hit(board,user,target,move,team) {
     return amount;
 }
 
-function parse(command,request,bench) {
+function parse(command,request,bench,rules) {
     const parts=command.replace(/^\/choose /,'').split(/,\s*/);
     if (parts.length!==2) return null;
     const result=[];
@@ -77,7 +77,8 @@ function parse(command,request,bench) {
         if (kind!=='move'||extra) return null;
         const move=Dex.moves.get(request.active[i]?.moves[n-1]?.id);
         if (shields.has(move.id)) result.push({shield:true});
-        else if (move.basePower && (target==='1'||target==='2'||(!target&&move.target==='allAdjacentFoes')))
+        else if (rules?.support.has(move.id)) result.push({move,support:true});
+        else if (move.basePower && (target==='1'||target==='2'||(!target&&(move.target==='allAdjacentFoes'||rules && move.target==='allAdjacent'))))
             result.push({move,j:Number(target??1)-1});
         else return null;
     }
@@ -186,16 +187,17 @@ function decide(board,request,msg,data,mode) {
     }
     const foe=view[1].active.map((m,i)=>({...m,key:i+6}));
     view[1]={...view[1],active:foe};
-    const base=parse(msg.command,request,bench);
+    const rules=data.rules;
+    const base=parse(msg.command,request,bench,rules);
     if (!base) return null;
     const rows=[{index:-1,actions:base,lp:msg.logp}];
     const used=new Set([msg.command]);
-    const limits={attack:6,shield:4,switch:4};
+    const limits={attack:6,shield:4,switch:4,support:rules?3:0};
     for (const [index,o] of msg.options.entries()) {
         if (used.has(o.command)) continue;
-        const actions=parse(o.command,request,bench);
+        const actions=parse(o.command,request,bench,rules);
         if (!actions) continue;
-        const kind=actions.some(a=>a.switch)?'switch':actions.some(a=>a.shield)?'shield':'attack';
+        const kind=actions.some(a=>a.switch)?'switch':actions.some(a=>a.shield)?'shield':actions.some(a=>a.support)?'support':'attack';
         if (!limits[kind] || (mode==='attack' && kind!=='attack') || actions.every(a=>!a.move)) continue;
         if (kind==='attack' && o.logp<msg.options[0].logp-5) continue;
         limits[kind]--;
@@ -210,7 +212,7 @@ function decide(board,request,msg,data,mode) {
         if (!cache.has(key)) cache.set(key,hit(board,u,t,m,view[Number(t.key>=6)]));
         return cache.get(key);
     };
-    const ctx={view,board,weights:data.weights,amount,continuation};
+    const ctx={view,board,weights:data.weights,amount,continuation,bench,best,hit,speed};
     const p=forward(data.net,inputs(view)).p;
     const pools=foe.map(m=>pool(m,data));
     let seed=board.turn+496;
@@ -224,10 +226,11 @@ function decide(board,request,msg,data,mode) {
         const response=foe.map((m,i)=>best(m,moves[i],view[0].active,cls<0?-1:i?cls%4:Math.floor(cls/4),amount));
         const world={response,moves,draws:Array.from({length:12},()=>[rand(),rand(),rand()]),
             depth:mode==='full' && n>=4?3:2};
+        if (rules) rules.prepare(ctx,world,p,n);
         for (const [i,a] of response.entries()) if (a)
             for (let k=0;k<2;k++) if (a.j===k||spread(a.move)) incoming[k]+=amount(foe[i],view[0].active[k],a.move)*0.925;
         for (const row of rows) {
-            const {value,loss}=simulate(ctx,row,world);
+            const {value,loss}=(rules?.simulate??simulate)(ctx,row,world);
             if (row.index===-1) for (let k=0;k<2;k++) danger[k]+=loss[k];
             row.sum=(row.sum??0)+value;
             row.low=Math.min(row.low??1,value);
@@ -243,8 +246,9 @@ function decide(board,request,msg,data,mode) {
     const top=rows.reduce((a,b)=>a.rank>=b.rank?a:b);
     const gain=top.rank-rows[0].rank;
     const change=gain>(top.kind==='attack'?0.018:0.045);
+    if (data.record) data.record(rows.map(({index,rank,mean})=>({index,rank,mean})));
     return {index:change?top.index:-1,kind:change?top.kind:null,worlds:n,candidates:rows.length,
         ko:danger.map(v=>v/n),incoming:incoming.map(v=>v/n),gain};
 }
 
-module.exports={Field,decide,hit,speed,parse,simulate};
+module.exports={Field,decide,hit,speed,parse,simulate,reserve};

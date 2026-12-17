@@ -8,9 +8,8 @@
 enum { MAX_LABELS = 16384 };
 
 // use both action ids and the exact accepted command to recover the two targets
-static int label(Decision *d, const Policy *p, const RuntimeMessage *msg) {
-    int a = msg->action, b = msg->action2;
-    if (!msg->accepted || (p->slots[0] ? a < 0 || a >= 14 : a != -1) ||
+int match_command(Decision *d, const Policy *p, int a, int b, const char *command) {
+    if ( (p->slots[0] ? a < 0 || a >= 14 : a != -1) ||
         (p->slots[1] ? b < 14 || b >= 28 : b != -1)) return 0;
     d->pair = (a < 0 ? 0 : 14*a) + (b < 0 ? 0 : b-14);
     FactorizedActionChoice choice;
@@ -21,7 +20,7 @@ static int label(Decision *d, const Policy *p, const RuntimeMessage *msg) {
             d->target[1] = choice.slot1_target_index = k;
             char cmd[256];
             if (isfinite(likelihood(p,d)) && factorized_choice_to_command(&d->request,&choice,cmd,sizeof(cmd)) &&
-                !strcmp(cmd,msg->command)) return 1;
+                !strcmp(cmd,command)) return 1;
         }
     }
     return 0;
@@ -50,7 +49,7 @@ int load_examples(Trial *m, Step *s, Dataset *data, const char *path) {
         if (strcmp(battle,msg.battle_id)) goto done;
         if (pending >= 0) {
             if (msg.type != RUNTIME_MSG_DECISION || msg.accepted != 1 || msg.request_id != pending ||
-                !label(&data->rows[data->count].decision,&s->policy,&msg)) goto done;
+                !match_command(&data->rows[data->count].decision,&s->policy,msg.action,msg.action2,msg.command)) goto done;
             pending = -1;
             data->count++;
         } else if (terminal) {

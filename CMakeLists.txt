@@ -199,5 +199,8 @@ add_executable(entity_trial src/trial_cli.c)
 target_link_libraries(entity_trial PRIVATE entity_trial_core)
 add_executable(entity_trial_tests src/trial_tests.c)
 target_link_libraries(entity_trial_tests PRIVATE entity_trial_core)
+add_executable(entity_distill src/entity_distill.c)
+target_link_libraries(entity_distill PRIVATE entity_trial_core)
+
 add_executable(entity_imitation src/entity_imitation.c)
 target_link_libraries(entity_imitation PRIVATE entity_trial_core)
