@@ -9,7 +9,7 @@
 #include "action_mapper.h"
 #include <math.h>
 
-enum { SHORTLIST = 12 };
+enum { SHORTLIST = 256 };
 typedef struct {
     int pair, left, right;
     double logp;
@@ -34,6 +34,7 @@ typedef struct {
 
 // rank complete commands including conditional target probabilities
 static int shortlist(Actor *a, Decision *d, const Policy *p, char *json, int slot) {
+    const int limit=searching==2?SHORTLIST:12;
     int pair=d->pair, left=d->target[0], right=d->target[1];
     a->count=0;
     for (int i=0;i<PAIRS;i++) {
@@ -47,8 +48,8 @@ static int shortlist(Actor *a, Decision *d, const Policy *p, char *json, int slo
                 if (!isfinite(lp)) continue;
                 int k=a->count;
                 while (k && a->options[k-1].logp<lp) k--;
-                if (k==SHORTLIST) continue;
-                if (a->count<SHORTLIST) a->count++;
+                if (k==limit) continue;
+                if (a->count<limit) a->count++;
                 memmove(a->options+k+1,a->options+k,(a->count-k-1)*sizeof(Option));
                 a->options[k]=(Option){i,l,r,lp,{0}};
             }
@@ -159,9 +160,9 @@ static int serve(Trial *model, Identity *id, int slots) {
         if (!newline) break;
         *newline = 0;
         if (!strcmp(line, "quit")) {clean = 1; break;}
-        if (!strcmp(line,"search")) {
+        if (!strcmp(line,"search") || !strcmp(line,"defense")) {
             if (searching || examples) break;
-            searching=1;
+            searching=!strcmp(line,"defense")?2:1;
             continue;
         }
         if (sscanf(line,"pick %d %d %d",&i,&count,&limit)==3) {
