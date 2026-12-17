@@ -1,5 +1,5 @@
 #pragma once
-#include "trial_policy.h"
+#include "candidates.h"
 
 enum { FLAT_GRU = 1, ENTITY_GRU = 2, GATES = 3 * MEMORY };
 
@@ -14,7 +14,7 @@ typedef struct {
 } Weights;
 
 typedef struct {
-    int family, inputs;
+    int family, inputs, variant;
     size_t bytes;
     Weights *w, *grad, *first, *second;
     unsigned seed, updates, consumed;
@@ -29,8 +29,11 @@ typedef struct {
     } tape;
     float x[OBSERVATION_FLAT_SIZE], previous[MEMORY], gates[GATES], reset[MEMORY], hidden[MEMORY];
     Policy policy;
+    CandidateTape candidates;
 } Step;
 
+int trial_extend(Trial *m, int variant);
+CandidateWeights *candidate_weights(const Trial *m, Weights *w);
 void *representation(Weights *w, int inputs);
 int trial_create(Trial *m, int family, unsigned seed, int training);
 int trial_allocate(Trial *m, int family, unsigned seed, int training);

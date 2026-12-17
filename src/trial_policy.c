@@ -1,4 +1,4 @@
-#include "trial_policy.h"
+#include "candidates.h"
 #include <math.h>
 #include <string.h>
 
@@ -29,6 +29,11 @@ static int allowed(const Decision *d, int slot, int local, int active) {
 }
 
 int decode(const Decoder *decoder, const float *hidden, const Decision *d, Policy *p) {
+    return decode_actions(decoder,hidden,d,p,NULL);
+}
+
+int decode_actions(const Decoder *decoder, const float *hidden, const Decision *d, Policy *p,
+                   const CandidateTape *tape) {
     float logits[OUTPUTS];
     memcpy(logits, decoder->bias, sizeof(logits));
     linear(hidden, *decoder->weights, logits, MEMORY, OUTPUTS);
@@ -52,6 +57,8 @@ int decode(const Decoder *decoder, const float *hidden, const Decision *d, Polic
             !request_choice_pair_is_valid(&d->request, a >= 0, a, b >= 0, b))
             continue;
         p->pairs.logp[i] = a >= 0 && b >= 0 ? logits[i] : logits[LOCAL + (a >= 0 ? a : b)];
+        if (tape && tape->standalone) p->pairs.logp[i] = 0;
+        if (tape) p->pairs.logp[i] += candidate_score(tape,a,b,-1);
         FactorizedActionChoice choice;
         factorized_action_choice_from_flat_actions(&choice, a, b);
         for (int s = 0; s < 2; s++) {
@@ -72,7 +79,9 @@ int decode(const Decoder *decoder, const float *hidden, const Decision *d, Polic
                 scores[j] = -INFINITY;
                 if (!(mask & (1 << j)))
                     continue;
-                scores[j] = logits[base + j];
+                scores[j] = tape && tape->standalone ? 0 : logits[base + j];
+                if (tape) scores[j] += candidate_score(tape,local,s ? a : b,j);
+                if (tape && tape->standalone) continue;
                 size_t indices[2], n = target_context_feature_indices(ctx, j, indices);
                 for (size_t k = 0; k < n; k++)
                     scores[j] += decoder->context[indices[k]];
@@ -154,6 +163,13 @@ double policy_distance(const Policy *old, const Policy *current) {
 
 void decoder_backward(const Decoder *decoder, Decoder *grad, const float *hidden, float *dh,
                       const Decision *d, const Policy *p, double dlogp, double dentropy, double dvalue) {
+    actions_backward(decoder,grad,hidden,dh,d,p,dlogp,dentropy,dvalue,NULL,NULL);
+}
+
+void actions_backward(const Decoder *decoder, Decoder *grad, const float *hidden, float *dh,
+                      const Decision *d, const Policy *p, double dlogp, double dentropy, double dvalue,
+                      const CandidateTape *tape, CandidateWeights *dw) {
+    CandidateGradient g = {.weights=dw};
     float dy[OUTPUTS] = {0};
     dy[VALUE] = dvalue * (1 - p->value * p->value);
     for (int i = 0; i < PAIRS; i++) {
@@ -164,7 +180,9 @@ void decoder_backward(const Decoder *decoder, Decoder *grad, const float *hidden
         int head = p->slots[0] && p->slots[1] ? i : LOCAL + action(p, i, p->slots[1]);
         // joint logits also control how frequently each target distribution is visited
         double conditional = p->conditional[i].entropy[0] + p->conditional[i].entropy[1];
-        dy[head] += dlogp * ((i == d->pair) - mass) + dentropy * mass * (conditional - lp - p->entropy);
+        double delta = dlogp * ((i == d->pair) - mass) + dentropy * mass * (conditional - lp - p->entropy);
+        if (!tape || !tape->standalone) dy[head] += delta;
+        if (tape) candidate_gradient(tape,&g,action(p,i,0),action(p,i,1),-1,delta);
         for (int s = 0; s < 2; s++) {
             if (!p->conditional[i].mask[s])
                 continue;
@@ -175,6 +193,8 @@ void decoder_backward(const Decoder *decoder, Decoder *grad, const float *hidden
                 double dt = -dentropy * mass * exp(t) * (t + p->conditional[i].entropy[s]);
                 if (i == d->pair)
                     dt += dlogp * ((j == d->target[s]) - exp(t));
+                if (tape) candidate_gradient(tape,&g,action(p,i,s),action(p,i,1-s),j,dt);
+                if (tape && tape->standalone) continue;
                 dy[p->conditional[i].head[s] + j] += dt;
                 size_t indices[2],
                     n = target_context_feature_indices(&p->conditional[i].context[s], j, indices);
@@ -185,5 +205,6 @@ void decoder_backward(const Decoder *decoder, Decoder *grad, const float *hidden
     }
     for (int j = 0; j < OUTPUTS; j++)
         grad->bias[j] += dy[j];
+    if (tape) candidates_finish(tape,&g,hidden,dh);
     linear_backward(hidden, *decoder->weights, dy, *grad->weights, dh, MEMORY, OUTPUTS);
 }

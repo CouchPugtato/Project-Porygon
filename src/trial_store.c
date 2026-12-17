@@ -34,6 +34,7 @@ static int publish(const char *path, const void *parts[], const size_t sizes[], 
 static uint64_t checksum(const Trial *m, Identity id) {
     id.fingerprint = 0;
     uint64_t h = artifact_fingerprint_bytes(0, &id, sizeof(id));
+    if (m->variant) h = artifact_fingerprint_bytes(h,&m->variant,sizeof(m->variant));
     h = artifact_fingerprint_bytes(h, m->w, m->bytes);
     h = artifact_fingerprint_bytes(h, m->first, m->bytes);
     return artifact_fingerprint_bytes(h, m->second, m->bytes);
@@ -43,6 +44,7 @@ int save_trial(const Trial *m, const char *path, const char *contract) {
     if (strlen(contract) != 64 || !m->first || !m->second)
         return 0;
     Layout header = layout;
+    header.decoder += m->variant;
     header.bytes = m->bytes;
     Identity id;
     memset(&id, 0, sizeof(id));
@@ -61,12 +63,14 @@ int load_trial(Trial *m, const char *path, Identity *id, int training) {
     FILE *file = fopen(path, "rb");
     if (!file)
         return 0;
-    Layout header;
-    int ok = fread(&header, sizeof(header), 1, file) == 1 && fread(id, sizeof(*id), 1, file) == 1 &&
-             !id->contract[64] && !memcmp(&header, &layout, offsetof(Layout, bytes)) &&
+    Layout header = {0}, expected = layout;
+    int ok = fread(&header, sizeof(header), 1, file) == 1 && fread(id, sizeof(*id), 1, file) == 1;
+    expected.decoder = header.decoder;
+    ok = ok && header.decoder >= 1 && header.decoder <= 4 &&
+             !id->contract[64] && !memcmp(&header, &expected, offsetof(Layout, bytes)) &&
              trial_allocate(m, id->family, id->seed, 1);
     if (ok) {
-        ok = header.bytes == m->bytes && fread(m->w, m->bytes, 1, file) == 1 &&
+        ok = trial_extend(m,header.decoder-1) && header.bytes == m->bytes && fread(m->w, m->bytes, 1, file) == 1 &&
              fread(m->first, m->bytes, 1, file) == 1 && fread(m->second, m->bytes, 1, file) == 1 &&
              fgetc(file) == EOF && !ferror(file) && checksum(m, *id) == id->fingerprint;
         m->updates = id->updates;

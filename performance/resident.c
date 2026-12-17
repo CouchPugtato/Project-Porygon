@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "timing.h"
+#include "temperature.h"
+
+static double temperature = 1;
 
 typedef struct {
     RawBattleState state;
@@ -48,7 +51,7 @@ static int process(Trial *model, Actor *a, Step *s, int slot, const char *line) 
             !build_action_mask_from_request(&mask, &d->request)) return 0;
         observation_from_raw_state(&d->obs, &a->state, &d->request, &mask);
         double start = wall_time();
-        if (!trial_forward(model, d, a->hidden, s) ||
+        if (!trial_forward(model, d, a->hidden, s) || !temper_turn(&s->policy, temperature) ||
             !select_turn(&s->policy, d, &a->rng, a->command, sizeof(a->command))) return 0;
         a->inference += wall_time() - start;
         memcpy(a->hidden, s->hidden, sizeof(a->hidden));
@@ -93,7 +96,7 @@ static int serve(Trial *model, Identity *id, int slots) {
             printf("%d {\"type\":\"ready\"}\n", i);
         } else if (sscanf(line, "update %d %d", &count, &limit) == 2) {
             Trajectory *batch[LANES];
-            if (count < 1 || count > slots || limit < 1) break;
+            if (temperature != 1 || count < 1 || count > slots || limit < 1) break;
             for (i = 0; i < slots; i++) {
                 if (i < count && !actors[i].done) goto end;
                 if (i >= count && actors[i].rng) goto end;
@@ -125,13 +128,23 @@ end:
 }
 
 int main(int argc, char **argv) {
-    if (argc != 6 || !id_tables_init()) return 1;
+    if ((argc < 6 || argc > 8) || !id_tables_init()) return 1;
+    if (argc >= 7) {
+        char *end;
+        temperature = strtod(argv[6], &end);
+        if (end == argv[6] || *end || !(temperature == 0 || temperature == 0.25 || temperature == 0.5 ||
+            temperature == 0.75 || temperature == 1)) return 1;
+    }
     int slots = atoi(argv[3]);
     if (slots < 1 || slots > LANES) return 1;
     Trial model = {0};
     Identity id;
     if (!load_trial(&model, argv[1], &id, 1) || strcmp(id.contract, argv[2]) || model.family != ENTITY_GRU)
         return 1;
+    if (argc == 8 && (strlen(argv[7]) != 1 || !trial_extend(&model,argv[7][0]-'0'))) {
+        trial_free(&model);
+        return 1;
+    }
     if (strcmp(argv[4], "cpu") && !device_open(argv[5], !strcmp(argv[4], "mixed"))) return 1;
     int ok = serve(&model, &id, slots);
     trial_free(&model);

@@ -1,5 +1,6 @@
 #include "trial_store.h"
 #include "id_tables.h"
+#include "temperature.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -244,6 +245,151 @@ static void recovery(void) {
     free(t);
 }
 
+static void temperatures(void) {
+    Policy *p = &a->policy;
+    memset(p,0,sizeof(*p));
+    for (int i=0;i<PAIRS;i++) p->pairs.logp[i] = -INFINITY;
+    p->pairs.logp[0] = log(0.6);
+    p->pairs.logp[1] = log(0.4);
+    p->conditional[0].mask[0] = 3;
+    for (int j=0;j<4;j++) p->conditional[0].logp[0][j] = j<2 ? log(0.5) : -INFINITY;
+    b->policy = *p;
+    CHECK(temper_turn(p,1) && !memcmp(p,&b->policy,sizeof(*p)));
+    CHECK(!temper_turn(p,-1));
+    CHECK(temper_turn(p,0.5) && fabs(exp(p->pairs.logp[1])-16./34) < 1e-10);
+    CHECK(temper_turn(&b->policy,0) && b->policy.pairs.logp[1] == 0);
+    CHECK(b->policy.entropy == 0 && p->entropy > 0);
+    CHECK(!isfinite(b->policy.pairs.logp[0]) && !isfinite(b->policy.pairs.logp[2]));
+}
+
+static ObsPokemon known(const char *name, int slot) {
+    int id = species_id_from_name(name);
+    return (ObsPokemon){.known=1,.active=slot>0,.active_slot=slot,.hp_frac=1,.species_id=id,
+        .species_known_mode=1,.type1_known_mode=1,.type2_known_mode=1,
+        .type1_id=species_type1_from_id(id),.type2_id=species_type2_from_id(id)};
+}
+
+static void permutation(Trial *m, Decision d) {
+    int ids[] = {move_id_from_name("thunderbolt"),move_id_from_name("protect"),
+                 move_id_from_name("surf"),move_id_from_name("quickattack")};
+    for (int pass=0;pass<2;pass++) {
+        ObsPokemon *p = d.obs.self_team;
+        for (int j=0;j<4;j++) {
+            int k = pass ? 3-j : j;
+            d.request.active[0].move_id[j] = p->move_id[j] = ids[k];
+            d.request.active[0].move_target[j] = k == 1 ? REQUEST_TARGET_SELF :
+                k == 2 ? REQUEST_TARGET_ALL_ADJACENT : REQUEST_TARGET_NORMAL;
+            p->move_type_id[j] = move_type_from_id(ids[k]);
+            p->move_pp_frac[j] = 0.25f*(k+1);
+            p->move_disabled[j] = k == 2;
+            d.obs.legal_mask[j] = k != 2;
+            d.obs.legal_mask[j+4] = k == 0;
+        }
+        CHECK(trial_forward(m,&d,zero,pass ? b : a));
+    }
+    CHECK(!memcmp(a->hidden,b->hidden,sizeof(a->hidden)));
+    for (int i=0;i<PAIRS;i++) {
+        int local = i/14;
+        int other = local >= 8 ? i : (local/4*4+3-local%4)*14+i%14;
+        double lp = a->policy.pairs.logp[i], mapped = b->policy.pairs.logp[other];
+        CHECK(lp == mapped || fabs(lp-mapped) < 1e-9);
+        if (!isfinite(lp)) continue;
+        for (int s=0;s<2;s++)
+            for (int j=0;j<4;j++) {
+                double x = a->policy.conditional[i].logp[s][j], y = b->policy.conditional[other].logp[s][j];
+                CHECK(x == y || fabs(x-y) < 1e-9);
+            }
+    }
+}
+
+static void actions_test(int variant) {
+    Trial m = {0}, copy = {0};
+    Decision d = fixture();
+    d.obs.self_team[0] = known("pikachu",1);
+    d.obs.self_team[1] = known("lapras",2);
+    d.obs.self_team[2] = known("gyarados",0);
+    d.obs.opp_team[0] = known("gyarados",1);
+    d.obs.opp_team[1] = known("garchomp",2);
+    d.request.active[0].move_id[0] = move_id_from_name("thunderbolt");
+    d.request.active_team_idx_known[0] = 1;
+    d.request.side_stats_spa[0] = 180;
+    d.request.side_stats_spe[0] = 250;
+    d.request.active[1].move_id[0] = move_id_from_name("icebeam");
+    d.request.active_team_idx_known[1] = 1;
+    d.request.active_team_idx[1] = 1;
+    d.request.side_stats_spa[1] = 190;
+    d.request.side_stats_spe[1] = 110;
+    d.target[1] = 3;
+    CHECK(trial_create(&m,ENTITY_GRU,37,1));
+    CHECK(trial_forward(&m,&d,zero,a));
+    CHECK(trial_extend(&m,variant) && trial_forward(&m,&d,zero,b));
+    if (variant != 3) CHECK(!memcmp(&a->policy,&b->policy,sizeof(Policy)));
+    CandidateTape *t = &b->candidates;
+    CHECK(t->row[30].x[SUPER] && t->row[30].x[EFFECT] == 1 && t->row[30].x[STAB]);
+    CHECK(t->row[30].x[SPEED_EDGE] > 0 && t->row[30].x[KO] && t->row[30].x[SPECIAL]);
+    CHECK(t->row[31].x[IMMUNE] && !t->row[31].x[DAMAGE] && !t->row[31].x[KO]);
+    CHECK(t->row[10].x[SWITCH_KNOWN] && t->row[10].x[SWITCH_PRESSURE] > 0);
+    d.obs.opp_team[0].species_known_mode = d.obs.opp_team[0].type1_known_mode = 0;
+    CHECK(trial_forward(&m,&d,zero,b));
+    CHECK(!t->row[30].x[TYPE_KNOWN] && !t->row[30].x[DAMAGE_KNOWN] && !t->row[30].x[SPEED_KNOWN]);
+    d.obs.opp_team[0] = known("gyarados",1);
+    CandidateWeights *w = candidate_weights(&m,m.w);
+    if (variant > 1) {
+        w->score[0] = 0.3f;
+        w->partner[1] = -0.4f;
+    }
+    float dh[MEMORY] = {0};
+    objective(&m,&d);
+    CHECK(fabs(candidate_score(t,0,14,-1)-candidate_score(t,14,0,-1)) < 1e-6);
+    trial_backward(&m,b,&d,dh,-1,-0.12,0.31);
+    trial_backward(&m,a,&d,dh,0,0,0);
+    difference(&m,&d,w->direct,FEATURES,"mechanics");
+    if (variant > 1) {
+        difference(&m,&d,*w->project,FEATURES*ACTION_WIDTH,"candidate projection");
+        difference(&m,&d,*w->state,MEMORY*ACTION_WIDTH,"candidate state");
+        difference(&m,&d,w->score,ACTION_WIDTH,"candidate readout");
+        difference(&m,&d,w->partner,ACTION_WIDTH,"partner");
+    }
+    memset(m.grad,0,m.bytes);
+    if (variant != 3) policy(&m,d);
+    // overfit the new scorer in isolation
+    for (int i=0;i<400;i++) {
+        CHECK(trial_forward(&m,&d,zero,a));
+        memset(dh,0,sizeof(dh));
+        trial_backward(&m,a,&d,dh,-1,0,0);
+        memset(m.grad,0,m.bytes-sizeof(CandidateWeights));
+        CHECK(trial_adam(&m,0.01f,1));
+    }
+    CHECK(trial_forward(&m,&d,zero,a));
+    printf("variant %d fit %.5f\n",variant,exp(likelihood(&a->policy,&d)));
+    printf("pair %.5f targets %.5f %.5f\n",exp(a->policy.pairs.logp[0]),
+           exp(a->policy.conditional[0].logp[0][2]),exp(a->policy.conditional[0].logp[1][3]));
+    CHECK(a->policy.conditional[0].logp[0][2] > log(0.94));
+    CHECK(likelihood(&a->policy,&d) > log(0.8));
+    if (variant == 3) {
+        permutation(&m,d);
+        Decision forced = d;
+        memset(forced.obs.legal_mask,0,sizeof(forced.obs.legal_mask));
+        forced.obs.legal_mask[10] = forced.obs.legal_mask[24] = 1;
+        forced.request.forced_switch_any = forced.request.force_switch[0] = forced.request.force_switch[1] = 1;
+        CHECK(trial_forward(&m,&forced,zero,a));
+        char cmd[256];
+        unsigned seed = 1;
+        CHECK(select_turn(&a->policy,&forced,&seed,cmd,sizeof(cmd)));
+        CHECK(!strcmp(cmd,"/choose switch 3, pass") && forced.logp == 0);
+    }
+    const char *contract = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const char *file = "candidate_trial_test.tmp";
+    Identity id;
+    CHECK(save_trial(&m,file,contract) && load_trial(&copy,file,&id,1));
+    CHECK(copy.variant == variant && copy.bytes == m.bytes && !memcmp(copy.w,m.w,m.bytes));
+    CHECK(!memcmp(copy.first,m.first,m.bytes) && !memcmp(copy.second,m.second,m.bytes));
+    CHECK(!trial_extend(&copy,variant == 1 ? 2 : 1));
+    CHECK(!remove(file));
+    trial_free(&copy);
+    trial_free(&m);
+}
+
 int main(void) {
     CHECK(id_tables_init());
     a = calloc(1, sizeof(Step));
@@ -252,6 +398,8 @@ int main(void) {
     learn(ENTITY_GRU);
     learn(FLAT_GRU);
     recovery();
+    temperatures();
+    for (int i=1;i<=3;i++) actions_test(i);
     free(a);
     free(b);
     puts("entity trial tests passed");

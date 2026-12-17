@@ -6,6 +6,41 @@
 
 void *representation(Weights *w, int inputs) { return w->input + (size_t)inputs * GATES; }
 
+CandidateWeights *candidate_weights(const Trial *m, Weights *w) {
+    return (CandidateWeights *)((Encoder *)representation(w,m->inputs) + 1);
+}
+
+// preserve the parent weights and optimizer moments during expansion
+int trial_extend(Trial *m, int variant) {
+    if (variant == m->variant) return 1;
+    if (m->family != ENTITY_GRU || m->variant || variant < 1 || variant > 3 || !m->w) return 0;
+    Weights **parts[] = {&m->w,&m->grad,&m->first,&m->second};
+    Weights *next[4] = {0};
+    size_t bytes = m->bytes + sizeof(CandidateWeights);
+    for (int i = 0; i < 4; i++) {
+        if (!*parts[i]) continue;
+        next[i] = calloc(1,bytes);
+        if (!next[i]) {
+            for (int j = 0; j < i; j++) free(next[j]);
+            return 0;
+        }
+        memcpy(next[i],*parts[i],m->bytes);
+    }
+    for (int i = 0; i < 4; i++) {
+        free(*parts[i]);
+        *parts[i] = next[i];
+    }
+    m->variant = variant;
+    m->bytes = bytes;
+    if (variant >= 2) {
+        CandidateWeights *w = candidate_weights(m,m->w);
+        unsigned seed = m->seed;
+        initialize_matrix(*w->project,FEATURES,ACTION_WIDTH,&seed);
+        initialize_matrix(*w->state,MEMORY,ACTION_WIDTH,&seed);
+    }
+    return 1;
+}
+
 void trial_free(Trial *m) {
     free(m->w);
     free(m->grad);
@@ -88,6 +123,35 @@ static void flat_backward(const FlatEncoder *p, FlatEncoder *g, const Step *s, c
     }
 }
 
+// sort move tokens and their legal flags together while retaining the original command indices
+static void canonical_moves(Entities *tokens) {
+    for (int i = 2; i < TOKENS; i += 5) {
+        Entity *moves = tokens->rows + i + 1;
+        int slot = tokens->active[0] == i ? 0 : tokens->active[1] == i ? 1 : -1;
+        int position = moves[0].count - 3;
+        for (int j = 1; j < 4; j++) {
+            for (int k = j; k > 0 && moves[k].categories[position+1] < moves[k-1].categories[position+1]; k--) {
+                Entity tmp = moves[k];
+                moves[k] = moves[k-1];
+                moves[k-1] = tmp;
+                if (slot < 0) continue;
+                for (int tera = 0; tera < 2; tera++) {
+                    float *mask = tokens->rows[0].features + 14 * slot + 4 * tera;
+                    float previous = mask[k-1];
+                    mask[k-1] = mask[k];
+                    mask[k] = previous;
+                }
+            }
+        }
+        for (int j = 0; j < 4; j++) {
+            Entity *move = moves+j;
+            move->categories[position] = move->categories[position+1];
+            move->categories[position+1] = move->categories[position+2];
+            move->count--;
+        }
+    }
+}
+
 int trial_forward(const Trial *m, const Decision *d, const float *previous, Step *s) {
     Weights *w = m->w;
     void *p = representation(w, m->inputs);
@@ -96,6 +160,7 @@ int trial_forward(const Trial *m, const Decision *d, const float *previous, Step
         return 0;
     if (m->family == ENTITY_GRU) {
         entity_tokens(&s->tape.entity.tokens, &d->obs, raw);
+        if (m->variant == 3) canonical_moves(&s->tape.entity.tokens);
         encoder_forward(p, &s->tape.entity, s->x);
     } else
         flat_forward(p, s);
@@ -115,12 +180,17 @@ int trial_forward(const Trial *m, const Decision *d, const float *previous, Step
         if (!isfinite(s->hidden[j]))
             return 0;
     }
-    return decode(&w->decoder, s->hidden, d, &s->policy);
+    if (m->variant) {
+        candidates_prepare(&s->candidates,candidate_weights(m,w),m->variant >= 2,s->hidden,d);
+        s->candidates.standalone = m->variant == 3;
+    }
+    return decode_actions(&w->decoder,s->hidden,d,&s->policy,m->variant ? &s->candidates : NULL);
 }
 
 void trial_backward(Trial *m, const Step *s, const Decision *d, float *dh, double dl, double de, double dv) {
     Weights *w = m->w, *g = m->grad;
-    decoder_backward(&w->decoder, &g->decoder, s->hidden, dh, d, &s->policy, dl, de, dv);
+    actions_backward(&w->decoder,&g->decoder,s->hidden,dh,d,&s->policy,dl,de,dv,
+                     m->variant ? &s->candidates : NULL,m->variant ? candidate_weights(m,g) : NULL);
     float dg[GATES], dr[MEMORY] = {0}, dx[OBSERVATION_FLAT_SIZE] = {0};
     for (int j = 0; j < MEMORY; j++) {
         float z = s->gates[j], n = s->gates[2 * MEMORY + j];

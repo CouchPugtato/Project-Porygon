@@ -173,6 +173,8 @@ add_library(entity_trial_core STATIC
     src/state_value.c
     src/entity_encoder.c
     src/trial_policy.c
+    src/candidates.c
+    src/tactical_scoring.c
     src/trial_model.c
     src/trial_store.c
     src/observation.c

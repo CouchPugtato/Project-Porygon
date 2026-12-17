@@ -32,7 +32,7 @@ async function verify(model) {
 async function collect(worker, plan, index, count, seed, split, opponent, history) {
     const start = now();
     const games = await Promise.all(Array.from({length: count}, (_, slot) =>
-        worker.game(slot, plan.teams, split, seed, index + slot,
+        worker.game(slot, plan.order?.(index + slot) ?? plan.teams, split, seed, index + slot,
             opponent ?? opponentAt(index + slot, plan.config.tacticalPercent), history,
             split === 'training' ? plan.pair?.(index + slot) : undefined)));
     return {games, collection: now() - start, inference: games.reduce((s,g) => s + g.inference, 0)};
@@ -50,7 +50,7 @@ async function train(plan, parent, lane) {
         throw Error('inconsistent recovery state');
     await verify(state.model);
     if (state.model.decisions === goal) return state;
-    const worker = new Resident(state.model, config.batch, config.backend, lane.uuid);
+    const worker = new Resident(state.model, config.batch, config.backend, lane.uuid, plan.options);
     let history, historyHash;
     let consumed = state.model.decisions;
     try {
@@ -113,7 +113,7 @@ async function evaluate(plan, jobs, limits, deadline) {
             const state = await resume(output, digest([plan.id, key, model.sha256]), {games: []});
             const cursor = () => offset * 2 + state.games.length * width;
             if (cursor() >= config.gamesPerOpponent) return state.games;
-            const worker = new Resident(model, 1, 'cpu');
+            const worker = new Resident(model, 1, 'cpu', null, plan.options);
             try {
                 await worker.receive(-1, 'ready');
                 while (cursor() < config.gamesPerOpponent) {
