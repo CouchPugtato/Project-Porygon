@@ -83,7 +83,7 @@ function sensitivity(states) {
         const outcomes=state.panels.flat();
         const delta=sum(outcomes.map(r=>r.scores[1]-r.scores[0]));
         const missing=sum(Object.entries(state.rejected)
-            .filter(([reason])=>['outside legal shortlist','choice rejected','turn limit','no pending request'].includes(reason))
+            .filter(([reason])=>/^(root|continuation) /.test(reason) || ['outside legal shortlist','choice rejected','turn limit','no pending request'].includes(reason))
             .map(([,count])=>count));
         return [(delta-missing)/(outcomes.length+missing),(delta+missing)/(outcomes.length+missing)];
     });
