@@ -69,7 +69,10 @@ function observeBeliefs(view) {
         }
         const source = parts.find(p => /^\[from\] (?:item|ability): /.test(p));
         const sourceOwner = parts.find(p => p.startsWith('[of] '));
-        const owner = sourceOwner ? identity(sourceOwner.slice(5), opponent) : who;
+        // absorption belongs to the healed pokemon even when the attacker is named
+        const absorbed = event === '-heal' && /^\[from\] ability: (Volt Absorb|Water Absorb|Dry Skin|Earth Eater)$/.test(source);
+        const traced = event === '-ability' && source === '[from] ability: Trace';
+        const owner = sourceOwner && !absorbed && !traced ? identity(sourceOwner.slice(5), opponent) : who;
         if (source && owner && pokemon.has(owner.key)) {
             const knownOwner = pokemon.get(owner.key), [, kind, name] = /^\[from\] (item|ability): (.+)$/.exec(source);
             if (kind === 'ability') knownOwner.ability = toID(name);
@@ -97,11 +100,13 @@ function observeBeliefs(view) {
             if (known.moves.length > 4) issue('more_than_four_observed_move_slots', who.key);
         }
         if (event === '-ability') {
-            known.ability = toID(parts[3]);
+            const ability = toID(parts[3]);
+            const rider = {calyrexshadow: 'asonespectrier', calyrexice: 'asoneglastrier'}[known.species];
+            known.ability = rider && ['unnerve', 'grimneigh', 'chillingneigh', 'asone'].includes(ability) ? rider : ability;
             if (parts.some(p => p.startsWith('[from]')))
                 issue('changed_ability', who.key);
         }
-        if (event === '-activate' && (parts[3] || '').startsWith('ability: '))
+        if (['-activate', '-start'].includes(event) && (parts[3] || '').startsWith('ability: '))
             known.ability = toID(parts[3].slice(9));
         if (event === '-activate' && (parts[3] || '').startsWith('item: '))
             known.item = {current: toID(parts[3].slice(6)), last_revealed: toID(parts[3].slice(6))};
@@ -240,7 +245,7 @@ function sampleRevealedSets(beliefs, {seed, samples = 16, attempts_per_set = 32,
                 const set = {species: species.name, level: evidence.level,
                     gender: evidence.gender || species.gender || pick(['M', 'F']),
                     ability: evidence.ability || pick(abilities),
-                    item: evidence.item === null ? pick(items) : evidence.item.current,
+                    item: evidence.item === null ? species.requiredItems?.[0] ?? pick(items) : evidence.item.current,
                     teraType: evidence.tera_type || pick(types), moves,
                     nature: pick(natures), ...sampleStats(rng)};
                 const problems = validateHypotheticalSet(set);

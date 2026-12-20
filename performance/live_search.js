@@ -3,6 +3,8 @@
 const {Resident}=require('./resident');
 const {Rollouts,InvalidBranch}=require('./rollout_pair');
 const {LiveWorlds}=require('./live_worlds');
+const {WeightedWorlds}=require('./weighted_worlds');
+const {weightedSearch}=require('./weighted_search');
 const {Field,decide}=require('./defense');
 const {screen}=require('./expanded_actions');
 const {inferenceSeed,seedTuple}=require('../tools/counterfactual_rollout');
@@ -79,7 +81,8 @@ class LivePlayer extends Resident {
         const agent=super.player(slot,...args);
         const {config,data,pool,model,runners}=this;
         const board=new Field(),log=[];
-        const beliefs=config.rollouts?new LiveWorlds(pool,seedTuple(config.seed,0,5)):null;
+        const weighted=config.approximate?new WeightedWorlds(pool,seedTuple(config.seed,0,5)):null;
+        const beliefs=!weighted && config.rollouts?new LiveWorlds(pool,seedTuple(config.seed,0,5)):null;
         const records=this.records=[];
         let view,own=null,started,update,spent=0;
         return {...agent,send:msg=>{
@@ -115,10 +118,21 @@ class LivePlayer extends Resident {
                     record.eligible=true;
                     record.legal=options.legal;
                     const deadline=started+Math.min(config.decisionMs,config.gameMs-spent);
-                    const result=beliefs?await search(runners,beliefs.worlds,view,options,config,deadline,record):
-                        select(options.scores);
+                    const reference=select(options.scores);
+                    let result=reference;
+                    if (weighted) {
+                        command=options.commands[reference];
+                        record.update=weighted.update(view,Math.min(started+config.rebuildMs,deadline));
+                        record.worlds=weighted.worlds.length;
+                        record.reference=reference;
+                        config.audit?.(view,weighted.worlds,command,record);
+                        if (config.rollouts)
+                            result=await weightedSearch(runners,weighted,view,options,config,deadline,record,reference);
+                    } else if (beliefs) {
+                        result=await search(runners,beliefs.worlds,view,options,config,deadline,record);
+                    }
                     if (typeof result==='number') {
-                        record.reason=beliefs?'rollout':'screen';
+                        record.reason=config.rollouts?'rollout':'screen';
                         record.choice=result;
                         command=options.commands[result];
                     } else record.reason=result;
@@ -140,7 +154,7 @@ class LivePlayer extends Resident {
 }
 
 async function start(parent,data,pool,model,config) {
-    if (![0,8,16,32].includes(config.rollouts) || !Number.isInteger(config.width) || config.width<1 ||
+    if (!(config.approximate?[0,4,8,16]:[0,8,16,32]).includes(config.rollouts) || !Number.isInteger(config.width) || config.width<1 ||
         config.width>2 || ![config.decisionMs,config.rebuildMs,config.gameMs].every(v=>Number.isFinite(v)&&v>0) ||
         config.gameMs>35000 || config.decisionMs>config.gameMs || config.rebuildMs>config.decisionMs)
         throw Error('invalid live budget');

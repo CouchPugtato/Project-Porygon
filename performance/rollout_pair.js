@@ -1,6 +1,8 @@
 'use strict';
 
 const {Resident}=require('./resident');
+const {features}=require('./position');
+const {predict}=require('./search_value');
 const {Field,decide}=require('./defense');
 const {executable}=require('./forecast_player');
 const {inferenceSeed,seedTuple}=require('../tools/counterfactual_rollout');
@@ -114,8 +116,19 @@ class Rollouts {
         const first=side==='p1'?0:1;
         try {
             await Promise.all(agents.map(a=>a.begin()));
+            const limit=battle.turn+(this.horizon??Infinity);
             let boundary=0,previous=0;
             while (!battle.ended) {
+                if (battle.turn>=limit && battle.requestState==='move') {
+                    // only the acting perspective for a truncated trajectory
+                    const view=playerObservation(battle,side);
+                    const board=new Field();
+                    for (const line of view.log) if (line) board.event(line);
+                    const score=predict(this.data.weights,features(board.view(view.request)));
+                    if (!Number.isFinite(score)) throw new InvalidBranch('unavailable leaf');
+                    await Promise.all(agents.map(a=>a.end(0)));
+                    return {score,turns:battle.turn,reply:agents[1-first].commands[0],trace:digest(agents.map(a=>a.commands))};
+                }
                 if (++boundary>96) throw new InvalidBranch('turn limit');
                 const pending=pendingSides(battle);
                 if (!pending.length) throw new InvalidBranch('no pending request');
