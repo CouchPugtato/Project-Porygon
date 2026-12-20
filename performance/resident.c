@@ -9,7 +9,7 @@
 #include "action_mapper.h"
 #include <math.h>
 
-enum { SHORTLIST = 256 };
+enum { SHORTLIST = 256, ALL_COMMANDS = PAIRS * 4 * 4, EXPANDED = 5 };
 typedef struct {
     int pair, left, right;
     double logp;
@@ -25,7 +25,7 @@ typedef struct {
     Trajectory data;
     float hidden[MEMORY], proposed[MEMORY];
     char command[256];
-    Option options[SHORTLIST];
+    Option options[ALL_COMMANDS];
     int count;
     int pending, terminal, done;
     unsigned rng;
@@ -34,7 +34,8 @@ typedef struct {
 
 // rank complete commands including conditional target probabilities
 static int shortlist(Actor *a, Decision *d, const Policy *p, const Step *step, char *json, int slot) {
-    const int limit=searching>=2?SHORTLIST:12;
+    // every joint action with both target masks in live search
+    const int limit=searching==EXPANDED?ALL_COMMANDS:searching>=2?SHORTLIST:12;
     int pair=d->pair, left=d->target[0], right=d->target[1];
     a->count=0;
     for (int i=0;i<PAIRS;i++) {
@@ -71,7 +72,7 @@ static int shortlist(Actor *a, Decision *d, const Policy *p, const Step *step, c
         printf("%s{\"action\":%d,\"action2\":%d,\"command\":\"%s\",\"logp\":%.12g}",
                k?",":"",x,y,o->command,o->logp);
     }
-    if (searching>=3) {
+    if (searching==3 || searching==4) {
         printf("],\"embedding\":[");
         for (int i=0;i<MEMORY;i++) printf("%s%.8g",i?",":"",step->x[i]);
     }
@@ -191,9 +192,9 @@ static int serve(Trial *model, Identity *id, int slots) {
         if (!newline) break;
         *newline = 0;
         if (!strcmp(line, "quit")) {clean = 1; break;}
-        if (!strcmp(line,"search") || !strcmp(line,"defense") || !strcmp(line,"residual") || !strcmp(line,"relations")) {
+        if (!strcmp(line,"expanded") || !strcmp(line,"search") || !strcmp(line,"defense") || !strcmp(line,"residual") || !strcmp(line,"relations")) {
             if (searching || examples) break;
-            searching=!strcmp(line,"relations")?4:!strcmp(line,"residual")?3:!strcmp(line,"defense")?2:1;
+            searching=!strcmp(line,"expanded")?EXPANDED:!strcmp(line,"relations")?4:!strcmp(line,"residual")?3:!strcmp(line,"defense")?2:1;
             continue;
         }
         if (sscanf(line,"pick %d %d %d",&i,&count,&limit)==3) {
