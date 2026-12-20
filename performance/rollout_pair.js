@@ -57,7 +57,7 @@ class Continuation {
             index=msg.options.findIndex(o=>o.command===override);
             if (index<0 && msg.command!==override) throw new InvalidBranch('outside legal shortlist');
         } else {
-            index=decide(this.board,view.request,msg,this.data,'defense')?.index??-1;
+            if (this.response!=='raw') index=decide(this.board,view.request,msg,this.data,this.response??'defense')?.index??-1;
         }
         if (index>=0) this.worker.send('pick '+this.slot+' '+n+' '+index);
         const {command,action,action2}=index<0?msg:msg.options[index];
@@ -116,15 +116,30 @@ class Rollouts {
         const first=side==='p1'?0:1;
         try {
             await Promise.all(agents.map(a=>a.begin()));
-            const limit=battle.turn+(this.horizon??Infinity);
+            let limit=battle.turn+(this.horizon??Infinity);
+            let extended=false;
             let boundary=0,previous=0;
             while (!battle.ended) {
+                agents[1-first].response=boundary===0?this.response:undefined;
                 if (battle.turn>=limit && battle.requestState==='move') {
                     // only the acting perspective for a truncated trajectory
                     const view=playerObservation(battle,side);
-                    const board=new Field();
-                    for (const line of view.log) if (line) board.event(line);
-                    const score=predict(this.data.weights,features(board.view(view.request)));
+                    let score;
+                    if (this.leaf) {
+                        const result=await this.leaf.evaluate(view);
+                        if (result.cached) this.record.cacheHits++;
+                        if (this.extend && !extended && result.unstable && result.score>0.2 && result.score<0.8) {
+                            extended=true;
+                            this.record.extensions++;
+                            limit++;
+                            continue;
+                        }
+                        score=result.score;
+                    } else {
+                        const board=new Field();
+                        for (const line of view.log) if (line) board.event(line);
+                        score=predict(this.data.weights,features(board.view(view.request)));
+                    }
                     if (!Number.isFinite(score)) throw new InvalidBranch('unavailable leaf');
                     await Promise.all(agents.map(a=>a.end(0)));
                     return {score,turns:battle.turn,reply:agents[1-first].commands[0],trace:digest(agents.map(a=>a.commands))};
@@ -166,7 +181,7 @@ class Rollouts {
             const check=await this.branch(world.position,row.view.side,commands[0],seed);
             if (digest(check)!==digest(results.get(commands[0]))) throw Error('replay mismatch');
         }
-        return {seed,roster:world.roster,scores:row.commands.map(c=>results.get(c).score),
+        return {seed,roster:world.roster,reply:results.get(commands[0]).reply,scores:row.commands.map(c=>results.get(c).score),
             turns:commands.map(c=>results.get(c).turns),branches:commands.length+Number(repeat)};
     }
 }

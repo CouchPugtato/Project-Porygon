@@ -28,6 +28,7 @@ test('matched branches share randomness and reuse identical commands',async()=>{
     const result=await runner.matched({},row,42,true,true);
     assert.deepEqual(calls,[['b',42],['a',42],['a',42]]);
     assert.deepEqual(result.scores,[0,1,1]);
+    assert.equal(result.reply,'fixed');
     runner.branch=async(p,s,c)=>({reply:c});
     await assert.rejects(runner.matched({},row,42),/observed root/);
     let trace=0;

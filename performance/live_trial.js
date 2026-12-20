@@ -14,7 +14,10 @@ const {resume}=require('../tools/entity_scale');
 const {publish,digest}=require('../tools/entity_trial');
 
 const audit=require('./belief_audit');
+const strategies=['value','responses','adaptive','extended'];
 const plans={
+    ...Object.fromEntries(strategies.map((name,i)=>[name,{id:541+i,count:44,seed:541,
+        rollouts:i<2?4:8,approximate:true,strategy:name,responses:i>=1,adaptive:i>=2,extend:i>=3,opponents:['current']} ])),
     ...Object.fromEntries([4,8,16].map((rollouts,i)=>['belief'+rollouts,
         {id:533+i,count:44,rollouts,approximate:true,seed:533,opponents:['screen']} ])),
     smoke:{id:524,count:4,rollouts:8,opponents:['tactical']},
@@ -49,6 +52,8 @@ function profile(rows) {
         overrides:count(r=>r.reference!==undefined&&r.choice!==undefined&&r.choice!==r.reference),
         reconstructed:count(ready),beyondOpening:count(r=>r.turn>1),
         laterReconstructed:count(r=>r.turn>1&&ready(r)),laterCompleted:completed.filter(r=>r.turn>1).length,
+        extensions:eligible.reduce((s,r)=>s+(r.extensions??0),0),cacheHits:eligible.reduce((s,r)=>s+(r.cacheHits??0),0),
+        variedReplies:eligible.some(r=>r.replies?.some(reply=>reply==null))?null:count(r=>new Set(r.replies).size>1),extraBudget:count(r=>r.rollouts>4),
         maxCommands:Math.max(...records.map(r=>r.native)),reasons,failures,rollouts,
         disclosures:rows.reduce((n,r)=>n+r.confirmed,0),seconds,rolloutsPerSecond:seconds?rollouts/seconds:0,
         meanMs:1000*seconds/records.length,p95Ms:times[Math.ceil(times.length*0.95)-1],maxMs:times.at(-1),
@@ -80,8 +85,51 @@ async function confirmation() {
         opponents:['screen','random','tactical','parent','teacher'],sources:reports.map(r=>r.id)};
 }
 
+async function selectStrategy() {
+    const candidates=[];
+    const evaluator=await verified(require('./strategy_value').output);
+    // development games preceded the reply reporting change
+    const first=await verified(directory(plans.value.id)+'/report.json');
+    const source=await verified((first.auditDirectory??'models/diagnostics/run_0540_belief_audit')+'/report.json');
+    if (!source.result.passed) throw Error('development reconstruction audit failed');
+    const signature=digest(source.hashes);
+    for (const name of strategies) {
+        const plan=plans[name];
+        const r=await verified(directory(plan.id)+'/report.json');
+        if (digest(r.plan)!==digest(plan) || r.evaluator!==digest(evaluator) || r.audit!==signature ||
+            r.scores.current.games!==plan.count*3) throw Error('incompatible search comparison');
+        if (r.reliable && !r.stats.reasons['invalid branch'] && r.stats.p95Ms<=1500) candidates.push(r);
+    }
+    candidates.sort((a,b)=>b.scores.current.score-a.scores.current.score || a.stats.meanMs-b.stats.meanMs);
+    if (!candidates.length) throw Error('no reliable search configuration');
+    return {...candidates[0].plan,id:545,count:64,seed:545,currentCount:128,
+        opponents:['current','random','tactical','teacher','parent','screen'],sources:candidates.map(r=>r.id)};
+}
+
+function pairedEvidence(rows) {
+    const groups=new Map();
+    for (const r of rows) {
+        const key=r.lane+'/'+Math.floor(r.index/2);
+        groups.set(key,(groups.get(key)??0)+2*r.score-1);
+    }
+    let probabilities=new Map([[0,1]]),observed=0,wins=0,ties=0;
+    for (const gap of groups.values()) {
+        observed+=gap;
+        wins+=Number(gap>0);
+        ties+=Number(!gap);
+        const next=new Map();
+        for (const [v,p] of probabilities) for (const x of [v-gap,v+gap]) next.set(x,(next.get(x)??0)+p/2);
+        probabilities=next;
+    }
+    let p=0;
+    for (const [v,prob] of probabilities) if (Math.abs(v)>=Math.abs(observed)) p+=prob;
+    return {wins,ties,losses:groups.size-wins-ties,twoSided:p};
+}
+
 async function run(name) {
-    const plan=name==='beliefConfirm'?await confirmation():plans[name];
+    const plan=name==='strategyConfirm'?await selectStrategy():name==='beliefConfirm'?await confirmation():plans[name];
+    const evaluator=plan?.strategy?await verified(require('./strategy_value').output):null;
+    if (evaluator && !evaluator.passed) throw Error('held out value error did not improve');
     if (!plan) throw Error('unknown live trial');
     if (plan.approximate) {
         const report=await verified(audit.dir+'/report.json');
@@ -101,28 +149,33 @@ async function run(name) {
             './rollout_pair','./correction_model','./correction_features','../tools/planner_beliefs','../tools/opening_world',
             '../tools/position_simulator','../external/pokemon-showdown/dist/sim/battle'].map(f=>require.resolve(f))].map(hashFile));
         if (plan.approximate) hashes.push(...await audit.signature());
+        if (evaluator) hashes.push(digest(evaluator));
         const id=digest([plan,limits,parents,data.id,pool.hash,hashes,model]);
         const opponents=plan.opponents??['random','tactical','parent','teacher'];
         const jobs=opponents.flatMap(opponent=>parents.map((_,i)=>({opponent,i})));
         const gate=await resources({...require('./trial.json'),gpus:[]});
-        const results=await parallel(jobs,plan.rollouts && name!=='beliefConfirm'?1:2,gate,startTime+7200000,async(job,lane)=>{
+        const results=await parallel(jobs,plan.rollouts && !plan.strategy && name!=='beliefConfirm'?1:2,gate,startTime+7200000,async(job,lane)=>{
             const {opponent,i}=job;
-            const direct=['parent','teacher','screen'].includes(opponent);
+            const count=opponent==='current'?plan.currentCount??plan.count:plan.count;
+            const direct=['parent','teacher','screen','current'].includes(opponent);
             const path=dir+'/'+opponent+'_'+i+'.json';
             const state=await resume(path,digest([id,job]),{games:[]});
-            if (state.games.length===plan.count) return state.games;
-            const config={...limits,approximate:plan.approximate,rollouts:plan.rollouts,check:lane.check};
+            if (state.games.length===count) return state.games;
+            const config={...limits,...plan,net:evaluator?.net,check:lane.check};
+            const control={...limits,rollouts:4,approximate:true,check:lane.check};
             const agent=await live.start(parents[i],data,pool,model,config);
             let other;
             try {
-                if (opponent==='screen') other=await live.start(parents[i],data,pool,model,{...limits,rollouts:0});
+                if (opponent==='current') other=await live.start(parents[i],data,pool,model,control);
+                else if (opponent==='screen') other=await live.start(parents[i],data,pool,model,{...limits,rollouts:0});
                 else if (direct) other=await start(parents[i],opponent==='teacher'?'defense':'raw',data);
-                for (let n=state.games.length;n<plan.count;n++) {
+                for (let n=state.games.length;n<count;n++) {
                     await lane.check();
                     const seed=(plan.seed??(plan.rollouts && name!=='smoke'?525:plan.id))*1000000+i*100000+(direct?50000:0);
                     const index=direct?Math.floor(n/2):n,reverse=direct?n%2:0;
                     // independent search randomness without access to team generation seeds
-                    config.seed=inferenceSeed(84051,i*100+n,2);
+                    config.seed=inferenceSeed(plan.strategy?84051+plan.seed:84051,i*(plan.strategy?1000:100)+n,2);
+                    control.seed=config.seed;
                     const before=performance.now();
                     const game=await (reverse?other:agent).game(0,null,'native',seed,index,
                         direct?'historical':opponent,reverse?agent:other);
@@ -138,7 +191,7 @@ async function run(name) {
         const scores={};
         if (name!=='smoke') for (const opponent of opponents) {
             const rows=results.filter((_,i)=>jobs[i].opponent===opponent).flat();
-            if (['parent','teacher','screen'].includes(opponent)) scores[opponent]=headToHead(rows);
+            if (['parent','teacher','screen','current'].includes(opponent)) scores[opponent]={...headToHead(rows),paired:pairedEvidence(rows)};
             else {
                 const pairs=[];
                 for (let i=0;i<rows.length;i+=2) pairs.push((rows[i].score+rows[i+1].score)/2);
@@ -148,11 +201,12 @@ async function run(name) {
                     draws:rows.filter(r=>r.score===0.5).length,approximate95:[Math.max(0,score-margin),Math.min(1,score+margin)]};
             }
         }
-        const report={id,plan,limits,stats,reliable:!!plan.rollouts&&reliable(stats),scores};
+        const report={id,plan,limits,stats,evaluator:evaluator?digest(evaluator):null,
+            auditDirectory:plan.approximate?audit.dir:null,audit:plan.approximate?digest(await audit.signature()):null,reliable:!!plan.rollouts&&reliable(stats),scores};
         await publish(dir+'/report.json',report);
         console.log(stats,scores);
     } finally {await lock.release();}
 }
 if (require.main===module) run(process.argv[2]).catch(e=>{console.error(e.stack.slice(0,750));process.exitCode=1;});
-module.exports={profile,reliable,finalist};
+module.exports={profile,reliable,finalist,pairedEvidence};
 

@@ -83,6 +83,7 @@ class LivePlayer extends Resident {
         const board=new Field(),log=[];
         const weighted=config.approximate?new WeightedWorlds(pool,seedTuple(config.seed,0,5)):null;
         const beliefs=!weighted && config.rollouts?new LiveWorlds(pool,seedTuple(config.seed,0,5)):null;
+        for (const runner of runners) runner.leaf?.cache.clear();
         const records=this.records=[];
         let view,own=null,started,update,spent=0;
         return {...agent,send:msg=>{
@@ -149,7 +150,7 @@ class LivePlayer extends Resident {
         }};
     }
     async close() {
-        await Promise.all([super.close(),...this.runners.map(r=>r.close())]);
+        await Promise.all([super.close(),...this.runners.flatMap(r=>[r.close(),r.leaf?.close()])]);
     }
 }
 
@@ -161,7 +162,20 @@ async function start(parent,data,pool,model,config) {
     const player=new LivePlayer(parent,1,'cpu',null,{executable,mixInference:true});
     const runners=Array.from({length:config.rollouts?config.width:0},()=>new Branches(parent,data));
     Object.assign(player,{data,pool,model,config,runners});
-    return ready(player);
+    try {
+        await ready(player);
+        if (config.net) {
+            const {Leaf}=require('./strategy_leaf');
+            for (const runner of runners) {
+                runner.leaf=new Leaf(parent,config.net);
+                await runner.leaf.start();
+            }
+        }
+        return player;
+    } catch (error) {
+        await player.close();
+        throw error;
+    }
 }
 module.exports={start,search,allocation,select,executable};
 
