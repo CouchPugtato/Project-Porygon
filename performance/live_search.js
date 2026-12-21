@@ -6,6 +6,7 @@ const {LiveWorlds}=require('./live_worlds');
 const {WeightedWorlds}=require('./weighted_worlds');
 const {weightedSearch}=require('./weighted_search');
 const {Field,decide}=require('./defense');
+const {profiles,prepare,attribution}=require('./interventions');
 const {screen}=require('./expanded_actions');
 const {inferenceSeed,seedTuple}=require('../tools/counterfactual_rollout');
 
@@ -112,14 +113,21 @@ class LivePlayer extends Resident {
                 worlds:beliefs?.worlds.length??0,update,eligible:false,reason:'no disagreement'};
             records.push(record);
             let command=teacher;
-            if (teacher!==msg.command) {
+            const agreement=teacher===msg.command;
+            const profile=profiles[config.integration];
+            if (!agreement || profile?.agreement && decision && view.phase==='move') {
                 record.reason='no screen';
-                const options=screen(view,msg,[msg.command,teacher],data,model);
+                const options=screen(view,msg,[msg.command,teacher],data,model,
+                    profile?prepare(view,config,agreement):undefined);
                 if (options) {
                     record.eligible=true;
                     record.legal=options.legal;
                     const deadline=started+Math.min(config.decisionMs,config.gameMs-spent);
-                    const reference=select(options.scores);
+                    const reference=agreement?0:select(options.scores.slice(0,5));
+                    if (profile) {
+                        record.tactical=options.commands[reference];
+                        record.agreement=agreement;
+                    }
                     let result=reference;
                     if (weighted) {
                         command=options.commands[reference];
@@ -139,6 +147,11 @@ class LivePlayer extends Resident {
                     } else record.reason=result;
                 }
             }
+            if (profile) {
+                record.detail=attribution(view,teacher,msg.command,command,record);
+                if (!decision) record.detail.agreement=null;
+                config.inspect?.(view,record);
+            }
             record.changed=command!==teacher;
             record.ms=performance.now()-started;
             spent+=record.ms;
@@ -155,6 +168,8 @@ class LivePlayer extends Resident {
 }
 
 async function start(parent,data,pool,model,config) {
+    if (config.integration && (!profiles[config.integration] || !config.preference || !config.approximate ||
+        config.rollouts!==4 || config.calibration?.length!==4)) throw Error('invalid intervention configuration');
     if (!(config.approximate?[0,4,8,16]:[0,8,16,32]).includes(config.rollouts) || !Number.isInteger(config.width) || config.width<1 ||
         config.width>2 || ![config.decisionMs,config.rebuildMs,config.gameMs].every(v=>Number.isFinite(v)&&v>0) ||
         config.gameMs>35000 || config.decisionMs>config.gameMs || config.rebuildMs>config.decisionMs)
@@ -177,5 +192,5 @@ async function start(parent,data,pool,model,config) {
         throw error;
     }
 }
-module.exports={start,search,allocation,select,executable};
+module.exports={Branches,start,search,allocation,select,executable};
 

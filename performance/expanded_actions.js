@@ -98,7 +98,7 @@ function forecastScore(ctx,request,row) {
     return total/4+0.015*row.quick;
 }
 
-function screen(view,msg,commands,data,model) {
+function screen(view,msg,commands,data,model,prepare) {
     let legal;
     try {legal=new Set(expandedMoveActions(view).turns.map(t=>t.command));}
     catch (e) {
@@ -130,13 +130,15 @@ function screen(view,msg,commands,data,model) {
         if (!Number.isFinite(row.score)) throw Error('invalid tactical estimate');
         row.x.push(row.score);
     }
-    const chosen=commands.map(c=>options.get(c));
+    const chosen=[...new Set(commands)].map(c=>options.get(c));
+    const finish=prepare?.(ranked,picks,row=>forecastScore(ctx,view.request,row));
     const diverse=r=>r.score-0.018*chosen.filter(c=>c.kind===r.kind).length-
         0.04*Number(chosen.some(c=>canonical(c.command).replaceAll(' terastallize','')===canonical(r.command).replaceAll(' terastallize','')));
     while (chosen.length<Math.min(5,picks.size)) {
         chosen.push([...picks].filter(r=>!chosen.includes(r)).sort((a,b)=>diverse(b)-diverse(a))[0]);
     }
-    return {legal:legal.size,screened:picks.size,residual,commands:chosen.map(r=>r.command),
+    const proposal=finish?.(chosen);
+    return {...(proposal?{proposal}:{}),legal:legal.size,screened:picks.size,residual,commands:chosen.map(r=>r.command),
         kinds:chosen.map(r=>r.kind),x:chosen.map(r=>r.x),scores:chosen.map(r=>r.score)};
 }
 
