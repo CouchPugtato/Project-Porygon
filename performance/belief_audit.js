@@ -16,7 +16,7 @@ const {restorePosition,playerObservation}=require('../tools/position_simulator')
 const {observeBeliefs}=require('../tools/belief_state');
 const {Dex}=require('../external/pokemon-showdown/dist/sim');
 
-const runId=546;
+const runId=550;
 const dir='models/diagnostics/run_0'+runId+'_belief_audit';
 
 function validate(view,world,command) {
@@ -102,7 +102,7 @@ function summary(games) {
 
 async function signature() {
     return Promise.all([__filename,live.executable,...['./observed_board','./weighted_worlds','./weighted_search',
-        './strategy_features','./strategy_leaf','./strategy_value','./strategy_samples','./live_search','./live_worlds','./rollout_pair','./expanded_actions','../tools/belief_state',
+        './preference_search','./preference_features','./preference_model','./strategy_features','./strategy_leaf','./strategy_value','./strategy_samples','./live_search','./live_worlds','./rollout_pair','./expanded_actions','../tools/belief_state',
         '../external/pokemon-showdown/dist/sim/battle'].map(f=>require.resolve(f))].map(hashFile));
 }
 

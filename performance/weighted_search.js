@@ -21,11 +21,15 @@ async function weightedSearch(runners,beliefs,view,options,config,deadline,recor
     if (worlds.length<4 || beliefs.stats.effective<3) return 'weak evidence';
     const ranked=options.scores.map((v,i)=>i).sort((a,b)=>options.scores[b]-options.scores[a]);
     const spread=options.scores[reference]-options.scores[ranked.at(-1)];
-    if (spread<0.005) return 'equivalent';
+    const {advice,blend}=require('./preference_search');
+    const tip=config.preference?advice(config.preference,view,options,ranked,reference):null;
+    if (tip) record.preference=tip;
+    if (spread<0.005 && !tip?.override) return 'equivalent';
     const gap=options.scores[reference]-options.scores[ranked[1]];
     const late=observeBeliefs(view).opponent.pokemon.filter(m=>m.fainted).length>=3;
-    const cap=gap>0.12?4:config.adaptive?Math.min(config.rollouts,worlds.length):config.rollouts;
+    const cap=config.preference?(tip?.override?Math.min(worlds.length,config.rollouts):4):gap>0.12?4:config.adaptive?Math.min(config.rollouts,worlds.length):config.rollouts;
     const ids=[reference,...ranked.filter(i=>i!==reference).slice(0,gap<0.05?2:1)];
+    if (tip?.override && !ids.includes(tip.alternative)) ids.push(tip.alternative);
     const commands=ids.map(i=>options.commands[i]);
     const rows=[];
     record.depth=late?4:gap<0.05?2:1;
@@ -59,7 +63,9 @@ async function weightedSearch(runners,beliefs,view,options,config,deadline,recor
     if (rows.length<4 || performance.now()>deadline) return 'deadline';
     const decision=choose(rows,0);
     record.estimate=decision;
-    return ids[decision.choice];
+    const choice=blend(decision,ids,tip);
+    if (tip) record.preferenceChanged=choice!==decision.choice;
+    return ids[choice];
 }
 module.exports={choose,weightedSearch};
 

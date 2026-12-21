@@ -65,9 +65,9 @@ async function choosePosition(game,ctx) {
     return best;
 }
 
-async function panels(ctx,row,seed,check) {
+async function panels(ctx,row,seed,check,start=0,count=2) {
     const results=[];
-    for (let p=0;p<2;p++) {
+    for (let p=start;p<start+count;p++) {
         const beliefs=new WeightedWorlds(ctx.pool,seedTuple(seed,p,13));
         const stats=beliefs.update(row.view,performance.now()+1000);
         if (beliefs.worlds.length!==plan.worlds || stats.effective<4) return {reason:'insufficient evidence'};
@@ -190,5 +190,5 @@ async function collect() {
     } finally {await lock.release();}
 }
 if (require.main===module) collect().catch(e=>{console.error(e.stack.slice(0,950));process.exitCode=1;});
-module.exports={dir,plan,path,priority,candidates,delta,reliability,summarize};
+module.exports={dir,plan,path,priority,candidates,choosePosition,panels,delta,reliability,summarize};
 

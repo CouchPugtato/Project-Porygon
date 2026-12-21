@@ -16,6 +16,8 @@ const {publish,digest}=require('../tools/entity_trial');
 const audit=require('./belief_audit');
 const strategies=['value','responses','adaptive','extended'];
 const plans={
+    ...Object.fromEntries([4,8].map((rollouts,i)=>['preference'+rollouts,{id:551+i,count:44,seed:551,
+        rollouts,approximate:true,strategy:'responses',responses:true,learned:true,opponents:['strategy']} ])),
     ...Object.fromEntries(strategies.map((name,i)=>[name,{id:541+i,count:44,seed:541,
         rollouts:i<2?4:8,approximate:true,strategy:name,responses:i>=1,adaptive:i>=2,extend:i>=3,opponents:['current']} ])),
     ...Object.fromEntries([4,8,16].map((rollouts,i)=>['belief'+rollouts,
@@ -52,6 +54,7 @@ function profile(rows) {
         overrides:count(r=>r.reference!==undefined&&r.choice!==undefined&&r.choice!==r.reference),
         reconstructed:count(ready),beyondOpening:count(r=>r.turn>1),
         laterReconstructed:count(r=>r.turn>1&&ready(r)),laterCompleted:completed.filter(r=>r.turn>1).length,
+        suggestions:count(r=>r.preference?.override),preferenceChanges:count(r=>r.preferenceChanged),
         extensions:eligible.reduce((s,r)=>s+(r.extensions??0),0),cacheHits:eligible.reduce((s,r)=>s+(r.cacheHits??0),0),
         variedReplies:eligible.some(r=>r.replies?.some(reply=>reply==null))?null:count(r=>new Set(r.replies).size>1),extraBudget:count(r=>r.rollouts>4),
         maxCommands:Math.max(...records.map(r=>r.native)),reasons,failures,rollouts,
@@ -126,11 +129,39 @@ function pairedEvidence(rows) {
     return {wins,ties,losses:groups.size-wins-ties,twoSided:p};
 }
 
+async function preferenceFinalist() {
+    const candidates=[];
+    const signature=digest(await audit.signature());
+    for (const n of [4,8]) {
+        const plan=plans['preference'+n];
+        const r=await verified(directory(plan.id)+'/report.json');
+        if (digest(plan)!==digest(r.plan) || r.audit!==signature || r.scores.strategy.games!==3*plan.count)
+            throw Error('incompatible preference comparison');
+        if (r.reliable && r.stats.preferenceChanges && !r.stats.reasons['invalid branch'] &&
+            r.stats.p95Ms<1500) candidates.push(r);
+    }
+    candidates.sort((a,b)=>b.scores.strategy.score-a.scores.strategy.score || a.plan.rollouts-b.plan.rollouts);
+    if (!candidates.length) throw Error('no reliable preference variant');
+    return {...candidates[0].plan,id:553,count:64,seed:553,strategyCount:128,
+        opponents:['strategy','random','tactical','teacher','parent','screen','current'],
+        sources:candidates.map(r=>r.id),expectedPreference:candidates[0].preference};
+}
+
 async function run(name) {
-    const plan=name==='strategyConfirm'?await selectStrategy():name==='beliefConfirm'?await confirmation():plans[name];
+    const plan=name==='preferenceConfirm'?await preferenceFinalist():name==='strategyConfirm'?await selectStrategy():name==='beliefConfirm'?await confirmation():plans[name];
     const evaluator=plan?.strategy?await verified(require('./strategy_value').output):null;
     if (evaluator && !evaluator.passed) throw Error('held out value error did not improve');
     if (!plan) throw Error('unknown live trial');
+    let preference;
+    if (plan.learned) {
+        const {target}=require('./preference_trial');
+        const report=await verified(target+'/report.json');
+        const selected=await verified(target+'/selection.json');
+        if (!report.passed || selected.id!==report.id || selected.model.kind!==report.kind ||
+            selected.model.kind==='transformer') throw Error('incompatible preference model');
+        preference=selected.model;
+        if (plan.expectedPreference && plan.expectedPreference!==digest(preference)) throw Error('changed scorer');
+    }
     if (plan.approximate) {
         const report=await verified(audit.dir+'/report.json');
         if (!report.result.passed || digest(report.hashes)!==digest(await audit.signature()))
@@ -149,6 +180,7 @@ async function run(name) {
             './rollout_pair','./correction_model','./correction_features','../tools/planner_beliefs','../tools/opening_world',
             '../tools/position_simulator','../external/pokemon-showdown/dist/sim/battle'].map(f=>require.resolve(f))].map(hashFile));
         if (plan.approximate) hashes.push(...await audit.signature());
+        if (preference) hashes.push(digest(preference));
         if (evaluator) hashes.push(digest(evaluator));
         const id=digest([plan,limits,parents,data.id,pool.hash,hashes,model]);
         const opponents=plan.opponents??['random','tactical','parent','teacher'];
@@ -156,17 +188,18 @@ async function run(name) {
         const gate=await resources({...require('./trial.json'),gpus:[]});
         const results=await parallel(jobs,plan.rollouts && !plan.strategy && name!=='beliefConfirm'?1:2,gate,startTime+7200000,async(job,lane)=>{
             const {opponent,i}=job;
-            const count=opponent==='current'?plan.currentCount??plan.count:plan.count;
-            const direct=['parent','teacher','screen','current'].includes(opponent);
+            const count=opponent==='strategy'?plan.strategyCount??plan.count:opponent==='current'?plan.currentCount??plan.count:plan.count;
+            const direct=['parent','teacher','screen','current','strategy'].includes(opponent);
             const path=dir+'/'+opponent+'_'+i+'.json';
             const state=await resume(path,digest([id,job]),{games:[]});
             if (state.games.length===count) return state.games;
-            const config={...limits,...plan,net:evaluator?.net,check:lane.check};
+            const config={...limits,...plan,preference,net:evaluator?.net,check:lane.check};
             const control={...limits,rollouts:4,approximate:true,check:lane.check};
+            if (opponent==='strategy') Object.assign(control,{net:evaluator.net,responses:true});
             const agent=await live.start(parents[i],data,pool,model,config);
             let other;
             try {
-                if (opponent==='current') other=await live.start(parents[i],data,pool,model,control);
+                if (opponent==='current'||opponent==='strategy') other=await live.start(parents[i],data,pool,model,control);
                 else if (opponent==='screen') other=await live.start(parents[i],data,pool,model,{...limits,rollouts:0});
                 else if (direct) other=await start(parents[i],opponent==='teacher'?'defense':'raw',data);
                 for (let n=state.games.length;n<count;n++) {
@@ -191,7 +224,7 @@ async function run(name) {
         const scores={};
         if (name!=='smoke') for (const opponent of opponents) {
             const rows=results.filter((_,i)=>jobs[i].opponent===opponent).flat();
-            if (['parent','teacher','screen','current'].includes(opponent)) scores[opponent]={...headToHead(rows),paired:pairedEvidence(rows)};
+            if (['parent','teacher','screen','current','strategy'].includes(opponent)) scores[opponent]={...headToHead(rows),paired:pairedEvidence(rows)};
             else {
                 const pairs=[];
                 for (let i=0;i<rows.length;i+=2) pairs.push((rows[i].score+rows[i+1].score)/2);
@@ -201,7 +234,7 @@ async function run(name) {
                     draws:rows.filter(r=>r.score===0.5).length,approximate95:[Math.max(0,score-margin),Math.min(1,score+margin)]};
             }
         }
-        const report={id,plan,limits,stats,evaluator:evaluator?digest(evaluator):null,
+        const report={id,plan,limits,stats,preference:preference?digest(preference):null,evaluator:evaluator?digest(evaluator):null,
             auditDirectory:plan.approximate?audit.dir:null,audit:plan.approximate?digest(await audit.signature()):null,reliable:!!plan.rollouts&&reliable(stats),scores};
         await publish(dir+'/report.json',report);
         console.log(stats,scores);
