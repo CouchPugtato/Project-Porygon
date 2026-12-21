@@ -15,11 +15,25 @@ const {compare}=require('./preference_model');
 const rootDir='models/diagnostics/run_0554_interventions';
 const output=rootDir+'/calibration.json';
 const stages=Object.keys(profiles);
-const directory=id=>'models/diagnostics/run_0'+id+'_live_search';
+const directory=id=>'models/diagnostics/run_0'+id+'_live_search_guarded';
 const plans=Object.fromEntries(stages.map((integration,i)=>[integration,{
     id:556+i,count:44,seed:556,rollouts:4,approximate:true,strategy:'responses',
     responses:true,learned:true,integration,opponents:['previous']
 }]));
+
+const interruption='intervention capacity pause';
+
+async function battleCapacity(gate,deadline) {
+    // stop at the first blocked sample before waiting on the battle clock
+    let sampled=false;
+    const ready=await gate.waitForCapacity(()=>{
+        if (sampled || Date.now()>=deadline) return false;
+        sampled=true;
+        return true;
+    });
+    if (Date.now()>=deadline) throw Error('experiment deadline reached');
+    if (ready===false) throw Error(interruption);
+}
 
 async function fit(check) {
     const {model}=await verified(target+'/selection.json');
@@ -107,4 +121,4 @@ async function run() {
     } finally {await lock.release();}
 }
 if (require.main===module) run().catch(e=>{console.error(e.stack);process.exitCode=1;});
-module.exports={plans,output,problem,attribution,qualifies,select,directory};
+module.exports={battleCapacity,interruption,plans,output,problem,attribution,qualifies,select,directory};

@@ -174,7 +174,7 @@ async function run(name) {
         const smoke=await verified(directory(plans.smoke.id)+'/report.json');
         if (!smoke.reliable) throw Error('live reconstruction coverage below threshold');
     }
-    const dir=directory(plan.id),startTime=Date.now();
+    const dir=plan.integration?trial.directory(plan.id):directory(plan.id),startTime=Date.now();
     await fs.mkdir(dir,{recursive:true});
     const lock=await acquireRunLock(dir);
     try {
@@ -191,43 +191,54 @@ async function run(name) {
         const opponents=plan.opponents??['random','tactical','parent','teacher'];
         const jobs=opponents.flatMap(opponent=>parents.map((_,i)=>({opponent,i})));
         const gate=await resources({...require('./trial.json'),gpus:[]});
-        const results=await parallel(jobs,plan.rollouts && !plan.strategy && name!=='beliefConfirm'?1:2,gate,startTime+7200000,async(job,lane)=>{
+        const singleLane=plan.integration || plan.rollouts && !plan.strategy && name!=='beliefConfirm';
+        const results=await parallel(jobs,singleLane?1:2,gate,startTime+7200000,async(job,lane)=>{
             const {opponent,i}=job;
             const count=opponent==='previous'?plan.previousCount??plan.count:opponent==='strategy'?plan.strategyCount??plan.count:opponent==='current'?plan.currentCount??plan.count:plan.count;
             const direct=['parent','teacher','screen','current','strategy','previous'].includes(opponent);
             const path=dir+'/'+opponent+'_'+i+'.json';
             const state=await resume(path,digest([id,job]),{games:[]});
             if (state.games.length===count) return state.games;
-            const config={...limits,...plan,calibration:calibration?.bins,preference,net:evaluator?.net,check:lane.check};
-            const control={...limits,rollouts:4,approximate:true,check:lane.check};
+            const check=plan.integration?()=>trial.battleCapacity(gate.gate,startTime+7200000):lane.check;
+            const config={...limits,...plan,calibration:calibration?.bins,preference,net:evaluator?.net,check};
+            const control={...limits,rollouts:4,approximate:true,check};
             if (opponent==='previous') Object.assign(control,{net:evaluator.net,responses:true,preference});
             if (opponent==='strategy') Object.assign(control,{net:evaluator.net,responses:true});
-            const agent=await live.start(parents[i],data,pool,model,config);
-            let other;
-            try {
-                if (opponent==='previous'||opponent==='current'||opponent==='strategy') other=await live.start(parents[i],data,pool,model,control);
-                else if (opponent==='screen') other=await live.start(parents[i],data,pool,model,{...limits,rollouts:0});
-                else if (direct) other=await start(parents[i],opponent==='teacher'?'defense':'raw',data);
-                for (let n=state.games.length;n<count;n++) {
-                    await lane.check();
-                    const seed=(plan.seed??(plan.rollouts && name!=='smoke'?525:plan.id))*1000000+i*100000+(direct?50000:0);
-                    const index=direct?Math.floor(n/2):n,reverse=direct?n%2:0;
-                    // independent search randomness without access to team generation seeds
-                    config.seed=inferenceSeed(plan.strategy?84051+plan.seed:84051,i*(plan.strategy?1000:100)+n,2);
-                    control.seed=config.seed;
-                    const views=[];
-                    if (plan.integration) config.inspect=(view,r)=>{views[r.index]=view;};
-                    const before=performance.now();
-                    const game=await (reverse?other:agent).game(0,null,'native',seed,index,
-                        direct?'historical':opponent,reverse?agent:other);
-                    state.games.push({lane:i,index,reverse,score:(1+game.result.reward*(reverse?-1:1))/2,
-                        problem:plan.integration?trial.problem(views,agent.records,n):null,
-                        confirmed:game.choice_rejections.length,records:agent.records,seconds:(performance.now()-before)/1000});
-                    if (plan.rollouts || (n+1)%4===0) await publish(path,state);
-                }
-                console.log(name,opponent,i,state.games.length,'games',Math.round((Date.now()-startTime)/1000)+'s');
-                return state.games;
-            } finally {await Promise.all([agent.close(),other?.close()]);}
+            for (;;) {
+                await lane.check();
+                const agent=await live.start(parents[i],data,pool,model,config);
+                let other;
+                try {
+                    if (opponent==='previous'||opponent==='current'||opponent==='strategy') other=await live.start(parents[i],data,pool,model,control);
+                    else if (opponent==='screen') other=await live.start(parents[i],data,pool,model,{...limits,rollouts:0});
+                    else if (direct) other=await start(parents[i],opponent==='teacher'?'defense':'raw',data);
+                    for (let n=state.games.length;n<count;n++) {
+                        if (plan.integration) await check();
+                        else await lane.check();
+                        const seed=(plan.seed??(plan.rollouts && name!=='smoke'?525:plan.id))*1000000+i*100000+(direct?50000:0);
+                        const index=direct?Math.floor(n/2):n,reverse=direct?n%2:0;
+                        // independent search randomness without access to team generation seeds
+                        config.seed=inferenceSeed(plan.strategy?84051+plan.seed:84051,i*(plan.strategy?1000:100)+n,2);
+                        control.seed=config.seed;
+                        const views=[];
+                        if (plan.integration) config.inspect=(view,r)=>{views[r.index]=view;};
+                        const before=performance.now();
+                        const game=await (reverse?other:agent).game(0,null,'native',seed,index,
+                            direct?'historical':opponent,reverse?agent:other);
+                        state.games.push({lane:i,index,reverse,score:(1+game.result.reward*(reverse?-1:1))/2,
+                            problem:plan.integration?trial.problem(views,agent.records,n):null,
+                            confirmed:game.choice_rejections.length,records:agent.records,seconds:(performance.now()-before)/1000});
+                        if (plan.rollouts || (n+1)%4===0) await publish(path,state);
+                    }
+                    console.log(name,opponent,i,state.games.length,'games',Math.round((Date.now()-startTime)/1000)+'s');
+                    return state.games;
+                } catch (error) {
+                    if (!plan.integration || !error.message.includes(trial.interruption)) throw error;
+                    state.interruptions=(state.interruptions??0)+1;
+                    await publish(path,state);
+                    console.log(name,'paused before saving game',state.games.length+1);
+                } finally {await Promise.all([agent.close(),other?.close()]);}
+            }
         });
         const stats=profile(results.flat());
         const scores={};

@@ -82,3 +82,17 @@ test('panel two independently grades missed opportunities and rejects harmful in
     assert.equal(gate(report,summary(Array(100).fill({grade:bad}))),false);
     assert.equal(gate(report,summary(Array(100).fill({grade:good}))),true);
 });
+
+test('a capacity pause interrupts only the active game and preserves real errors',async()=>{
+    const {battleCapacity}=require('./intervention_trial');
+    const deadline=Date.now()+10000;
+    const paused={waitForCapacity:async active=>{
+        assert.equal(active(),true);
+        return active();
+    }};
+    await assert.rejects(battleCapacity(paused,deadline),/intervention capacity pause/);
+    await battleCapacity({waitForCapacity:async active=>{assert.ok(active());}},deadline);
+    await assert.rejects(battleCapacity({waitForCapacity:async()=>{throw Error('missing telemetry');}},deadline),
+        /missing telemetry/);
+    await assert.rejects(battleCapacity({waitForCapacity:async active=>active()},0),/deadline reached/);
+});
