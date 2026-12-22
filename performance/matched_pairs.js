@@ -85,5 +85,5 @@ function nested(rows) {
     return ranked.sort((a,b)=>a.quantile-b.quantile||a.row.key.localeCompare(b.row.key)).map(x=>x.row);
 }
 
-module.exports={categories,mean,coin,orient,load,registry,describe,match,nested};
+module.exports={checkRow,categories,mean,coin,orient,load,registry,describe,match,nested};
 

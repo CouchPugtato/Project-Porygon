@@ -55,7 +55,7 @@ function learn(net,[a,b],target,rate) {
     for (let k=0;k<a.length;k++) net.linear[k]+=step*(b[k]-a[k]);
 }
 
-function train(rows,kind) {
+function train(rows,kind,initialSeed=54901) {
     if (!variants.includes(kind)) throw Error('unknown preference variant');
     const verified=rows.filter(r=>r.label.confirmed && r.label.first*r.label.repeat>0);
     const easy=verified.filter(r=>Math.abs(r.label.first)>=plan.margin);
@@ -67,7 +67,7 @@ function train(rows,kind) {
     const examples=fit.map(r=>({x:normalize(model,r),target:r.label.repeat,
         high:Math.abs(r.label.first)>=plan.margin,weight:Math.min(1,0.25+2*Math.abs(r.label.repeat))}));
     for (let j=0;j<5;j++) {
-        let seed=54901+j;
+        let seed=initialSeed+j;
         const random=()=>((seed=Math.imul(1664525,seed)+1013904223>>>0)/4294967296);
         const width=model.norm.mean.length+1;
         const net=network(width,12,seed);

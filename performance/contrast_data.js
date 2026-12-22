@@ -134,12 +134,12 @@ function partition(split,i) {
     return {goal,seed,path:matchedDir+'/'+split+'_'+i+'.json'};
 }
 
-async function run(split,limit,matched=false) {
-    if (!Object.hasOwn(matched?matchedTargets:targets,split) || !Number.isInteger(limit) || limit<1 || limit>500)
+async function run(split,limit,matched=false,campaign) {
+    if (!Object.hasOwn(campaign?.targets??(matched?matchedTargets:targets),split) || !Number.isInteger(limit) || limit<1 || limit>500)
         throw Error('expected split and up to five hundred games per lane');
     const gate=await verified('models/diagnostics/run_0564_intervention_benchmark/report.json');
     if (!gate.passed) throw Error('intervention gate failed');
-    const destination=matched?matchedDir:dir;
+    const destination=campaign?.destination??(matched?matchedDir:dir);
     await fs.mkdir(destination,{recursive:true});
     const lock=await acquireRunLock(destination);
     try {
@@ -150,10 +150,11 @@ async function run(split,limit,matched=false) {
         const {bins:calibration}=await verified(require('./intervention_trial').output);
         const hashes=[...await require('./belief_audit').signature(),...await Promise.all([__filename,
             require.resolve('./action_signal'),require.resolve('./forecast_player'),require('./forecast_player').executable].map(hashFile))];
+        if (campaign) hashes.push(campaign.id);
         const id=digest([gate.id,parents,data.id,pool.hash,model,net,preference,calibration,hashes]);
         const started=Date.now();
         const result=await parallel([0,1,2],3,await resources(require('./trial.json')),started+7000000,async(i,lane)=>{
-            const {goal,seed,path}=matched?partition(split,i):{goal:targets[split][i],
+            const {goal,seed,path}=campaign?campaign.lanes[i]:matched?partition(split,i):{goal:targets[split][i],
                 seed:565000000+Object.keys(targets).indexOf(split)*100000+i*10000,path:file(split,i)};
             const state=await resume(path,digest([id,split,i]),{seed,source:id,next:0,rows:[],invalid:{},screened:0});
             const parent=parents[i],runner=new Branches(parent,data);
@@ -177,7 +178,8 @@ async function run(split,limit,matched=false) {
                     if (row) {
                         state.screened++;
                         try {
-                            const sample=await verify(ctx,row,inferenceSeed(seed+7000000,n,7),lane.check);
+                            const draw=campaign?campaign.draws[i][n]:inferenceSeed(seed+7000000,n,7);
+                            const sample=await verify(ctx,row,draw,lane.check);
                             const team=digest(game.audit.find(e=>e.active).side.pokemon.map(p=>p.details).sort());
                             if (sample) state.rows.push({...sample,index,team});
                         } catch (error) {
@@ -196,4 +198,4 @@ async function run(split,limit,matched=false) {
     } finally {await lock.release();}
 }
 if (require.main===module) run(process.argv[2],Number(process.argv[3]),process.argv[4]==='matched').catch(e=>{console.error(e.stack.slice(0,900));process.exitCode=1;});
-module.exports={partition,matchedTargets,targets,dir,file,evidence,interaction,choose};
+module.exports={run,partition,matchedTargets,targets,dir,file,evidence,interaction,choose};
