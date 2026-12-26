@@ -16,6 +16,14 @@ function choose(rows,reference) {
 }
 
 async function weightedSearch(runners,beliefs,view,options,config,deadline,record,reference) {
+    const original=await searchTurn(runners,beliefs,view,options,config,deadline,record,reference);
+    if (!config?.review || typeof original!=='number' && original!=='agreement retained') return original;
+    const played=typeof original==='number'?original:reference;
+    const choice=await config.review(runners,view,options,config,deadline,record,played);
+    return choice===played?original:choice;
+}
+
+async function searchTurn(runners,beliefs,view,options,config,deadline,record,reference) {
     const {needsMore,responses}=require('./strategy_leaf');
     const worlds=beliefs.worlds;
     if (worlds.length<4 || beliefs.stats.effective<3) {
