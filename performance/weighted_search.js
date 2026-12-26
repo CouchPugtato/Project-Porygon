@@ -18,7 +18,13 @@ function choose(rows,reference) {
 async function weightedSearch(runners,beliefs,view,options,config,deadline,record,reference) {
     const {needsMore,responses}=require('./strategy_leaf');
     const worlds=beliefs.worlds;
-    if (worlds.length<4 || beliefs.stats.effective<3) return 'weak evidence';
+    if (worlds.length<4 || beliefs.stats.effective<3) {
+        if (config?.advice && options?.proposal) {
+            record.preference=options.proposal;
+            record.proposed=options.commands[options.proposal.alternative];
+        }
+        return 'weak evidence';
+    }
     const ranked=options.scores.slice(0,5).map((v,i)=>i).sort((a,b)=>options.scores[b]-options.scores[a]);
     const spread=options.scores[reference]-options.scores[ranked.at(-1)];
     const {advice,blend}=require('./preference_search');
@@ -33,11 +39,15 @@ async function weightedSearch(runners,beliefs,view,options,config,deadline,recor
     if (spread<0.005 && !tip?.override && !prior?.override) return 'equivalent';
     const gap=options.scores[reference]-options.scores[ranked[1]];
     const late=observeBeliefs(view).opponent.pokemon.filter(m=>m.fainted).length>=3;
-    const cap=config.preference?(tip?.override?Math.min(worlds.length,config.rollouts):4):gap>0.12?4:config.adaptive?Math.min(config.rollouts,worlds.length):config.rollouts;
+    const cap=config.advice?.adaptive && tip?.override?Math.min(8,worlds.length):config.preference?(tip?.override?Math.min(worlds.length,config.rollouts):4):gap>0.12?4:config.adaptive?Math.min(config.rollouts,worlds.length):config.rollouts;
     const ids=[reference,...ranked.filter(i=>i!==reference).slice(0,gap<0.05?2:1)];
     if (prior?.override && !ids.includes(prior.alternative)) ids.push(prior.alternative);
     const original=ids.slice();
     if (tip?.override && !ids.includes(tip.alternative)) ids.push(tip.alternative);
+    if (config.advice?.learned && tip?.override && ids.indexOf(tip.alternative)>1) {
+        ids.splice(ids.indexOf(tip.alternative),1);
+        ids.splice(1,0,tip.alternative);
+    }
     const commands=ids.map(i=>options.commands[i]);
     const rows=[];
     record.depth=late?4:gap<0.05?2:1;
@@ -65,6 +75,7 @@ async function weightedSearch(runners,beliefs,view,options,config,deadline,recor
         if (results.some(r=>r.status==='rejected')) return 'invalid branch';
         rows.push(...results.map(r=>r.value));
         record.rollouts=rows.length;
+        if (config.advice?.adaptive && rows.length===4 && !config.advice.extend(tip,rows,ids)) break;
         if (config.adaptive && rows.length===4 && !needsMore(rows)) break;
         if (rows.length>=4 && (performance.now()-started)*runners.length/rows.length+performance.now()>deadline) break;
     }
@@ -73,12 +84,13 @@ async function weightedSearch(runners,beliefs,view,options,config,deadline,recor
     record.estimate=decision;
     let choice=blend(decision,ids,tip);
     if (options.proposal) {
-        const restricted=choose(rows.map(r=>({...r,scores:r.scores.slice(0,original.length)})),0);
+        const restricted=choose(rows.map(r=>({...r,scores:original.map(id=>r.scores[ids.indexOf(id)])})),0);
         if (!record.agreement && (spread>=0.005 || prior?.override)) {
             record.previous=options.commands[original[blend(restricted,original,prior)]];
         }
         record.simulated=commands;
         choice=require('./interventions').integrate(decision,ids,tip,reference);
+        if (config.advice) choice=config.advice.choose(decision,ids,tip,choice);
         if (record.agreement && ids[choice]!==tip.alternative) choice=0;
         record.intervention=tip.override && ids[choice]===tip.alternative && commands[choice]!==record.previous;
     }

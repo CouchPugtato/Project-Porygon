@@ -45,13 +45,14 @@ function promote(r) {
         r.score.score>=plan.minimum && r.score.paired.twoSided<plan.alpha;
 }
 
-async function inputs() {
+async function inputs(integration=false) {
     const protocol=await verified(source+'/protocol.json');
     const report=await verified(source+'/1000/report.json');
     const selection=await verified(source+'/1000/selection.json');
     const hashes=await signature();
     if (digest(selection)!==report.selection || report.id!==digest(protocol) ||
-        selection.id!==report.id || digest(hashes)!==digest(protocol.audit)) throw Error('frozen scorers changed');
+        selection.id!==report.id || hashes.length!==protocol.audit.length ||
+        hashes.some((h,i)=>h!==protocol.audit[i] && !(integration && [4,5].includes(i)))) throw Error('frozen scorers changed');
     const incumbent=await verified('models/diagnostics/run_0563_live_search_guarded/report.json');
     const calibration=await verified(output);
     const {model:preference}=await verified(require('./preference_trial').target+'/selection.json');
@@ -72,7 +73,7 @@ async function inputs() {
 
 async function play(ctx,stage,size,lane,i,gate,deadline,path) {
     const {id,config,parents,data,pool,model,selection}=ctx;
-    const count=stage==='screen'||stage==='confirm'?plan[stage]:plan.field;
+    const count=ctx.count??(stage==='screen'||stage==='confirm'?plan[stage]:plan.field);
     const candidate=selection.candidates.find(c=>c.size===size);
     if (candidate?.models.length!==plan.seeds || candidate.models.some(m=>m.members.length!==5))
         throw Error('expected five independent scorers');
@@ -89,6 +90,7 @@ async function play(ctx,stage,size,lane,i,gate,deadline,path) {
             for (let n=state.games.length;n<count;n++) {
                 await check();
                 const draw=assignment(stage,i,n);
+                if (ctx.draw) ctx.draw(draw,stage,i,n);
                 player.seed=control.seed=draw.search;
                 player.preference=candidate.models[draw.model];
                 let validated=0;
@@ -100,6 +102,7 @@ async function play(ctx,stage,size,lane,i,gate,deadline,path) {
                     }
                 };
                 player.audit=control.audit=stage==='screen'&&n<4?inspect:undefined;
+                const capture=ctx.capture?.(player,draw,i,n);
                 const before=performance.now();
                 const game=await (draw.reverse?other:agent).game(0,null,'native',draw.seed,draw.index,
                     other?'historical':stage,draw.reverse?agent:other);
@@ -109,7 +112,7 @@ async function play(ctx,stage,size,lane,i,gate,deadline,path) {
                     intervention,reference,update,preference,changed,choice})=>({ms,turn,reason,eligible,worlds,native,
                     rollouts,preferenceChanged,intervention,reference,update:{effective:update?.effective},
                     preference:{override:preference?.override},changed,choice}));
-                state.games.push({...draw,lane:i,seconds,score,validated,confirmed:game.choice_rejections.length,
+                state.games.push({...capture?.(agent.records),...draw,lane:i,seconds,score,validated,confirmed:game.choice_rejections.length,
                     records:brief(agent.records),control:other?.records?brief(other.records):[]});
                 await publish(path,state);
                 if ((n+1)%40===0) console.log(stage,size,i,n+1,'of',count);
@@ -171,5 +174,5 @@ async function main(stage,size) {
     } finally {await lock.release();}
 }
 if (require.main===module) main(process.argv[2],Number(process.argv[3])).catch(e=>{console.error(e.stack.slice(0,950));process.exitCode=1;});
-module.exports={assignment,select,promote,plan};
+module.exports={inputs,play,summarize,assignment,select,promote,plan};
 

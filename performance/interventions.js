@@ -87,9 +87,11 @@ function prepare(view,config,agreement) {
                 const cost=Math.max(0,base.score-row.score);
                 const threshold=profile.threshold+(profile.adaptive?
                     penalty[kind]+0.2*cost+0.1*(0.65-confidence)+0.01*Number(agreement):0);
-                return {...prediction,row,kind,confidence,cost,threshold,
+                const proposal={...prediction,row,kind,confidence,cost,threshold,
                     override:(prediction.override || profile.threshold<0.05 && prediction.gap>2*prediction.spread) && value(prediction)>threshold};
-            }).sort((a,b)=>Number(b.override)-Number(a.override)||best(a,b));
+                return config.advice?config.advice.assess(proposal):proposal;
+            }).sort((a,b)=>Number(b.override)-Number(a.override)||
+                (config.advice?b.priority-a.priority:best(a,b)));
             const tip=suggestions[0];
             if (!tip) return;
             const {row,...signal}=tip;
