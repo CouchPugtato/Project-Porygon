@@ -50,9 +50,15 @@ async function inputs(integration=false) {
     const report=await verified(source+'/1000/report.json');
     const selection=await verified(source+'/1000/selection.json');
     const hashes=await signature();
+    const reviewed={
+        2:'f60b4eec30290b6a370a242d877d983b2739cd079a43966c6c2b0f737383bfa6',
+        3:'bd1beb33cb5e75425081f0c78f24930a97ab20102561a416d9ec8a88a7af0601',
+        13:'0fdd9ae0bf9c2235d4eae3b31ffebdf59b6d6d153c99a596943530e7d4926d15',
+        15:'d27e7de5891ed0bb696ea7fc2bbadda1c994a3de042b7a273cc96cd1d23146e2',
+    };
     if (digest(selection)!==report.selection || report.id!==digest(protocol) ||
         selection.id!==report.id || hashes.length!==protocol.audit.length ||
-        hashes.some((h,i)=>h!==protocol.audit[i] && !(integration && [4,5].includes(i)))) throw Error('frozen scorers changed');
+        hashes.some((h,i)=>h!==protocol.audit[i] && !(integration && ([4,5].includes(i)||reviewed[i]===h)))) throw Error('frozen scorers changed');
     const incumbent=await verified('models/diagnostics/run_0563_live_search_guarded/report.json');
     const calibration=await verified(output);
     const {model:preference}=await verified(require('./preference_trial').target+'/selection.json');

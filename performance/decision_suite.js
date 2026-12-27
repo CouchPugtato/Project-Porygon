@@ -11,21 +11,23 @@ const {protocol}=require('./decision_audit');
 const {estimate}=require('./rollout_report');
 
 const opponents=[...protocol.benchmark,'attack'];
+const assignments=[...opponents,'run_0563'];
 const sizes={screen:408,confirm:2400,field:204};
 
-function schedule(stage,opponent,attempt=0) {
-    if (!Object.hasOwn(sizes,stage)||!opponents.includes(opponent)||!Number.isInteger(attempt)||attempt<0||attempt>2)
+function schedule(stage,opponent,attempt=0,base=580000000) {
+    if (!Number.isSafeInteger(base)||base<0||base>2000000000) throw Error('invalid seed base');
+    if (!Object.hasOwn(sizes,stage)||!assignments.includes(opponent)||!Number.isInteger(attempt)||attempt<0||attempt>2)
         throw Error('invalid experiment assignment');
     if (stage!=='field'&&opponent!=='champion') throw Error('direct comparison requires the incumbent');
     const direct=!['random','tactical'].includes(opponent);
-    const offset=Object.keys(sizes).indexOf(stage)*10000000+opponents.indexOf(opponent)*1000000;
+    const offset=Object.keys(sizes).indexOf(stage)*10000000+assignments.indexOf(opponent)*1000000;
     return Array.from({length:sizes[stage]},(_,n)=>{
         const lane=n%3;
         const local=Math.floor(n/3);
         const index=direct?Math.floor(local/2):local;
         const pair=Math.floor(index/2);
         // common development teams and separate confirmation draws for each approach
-        const seed=580000000+offset+lane*10000+(stage==='screen'?0:attempt*100000);
+        const seed=base+offset+lane*10000+(stage==='screen'?0:attempt*100000);
         return {lane,index,reverse:direct&&local%2===1,seed,model:pair%5,
             search:inferenceSeed(seed,pair,4),opponent};
     });
@@ -33,9 +35,9 @@ function schedule(stage,opponent,attempt=0) {
 
 async function opponentFor(ctx,name,lane,config) {
     const model=ctx.parents[lane];
-    if (!opponents.includes(name)) throw Error('unknown opponent');
+    if (!assignments.includes(name)) throw Error('unknown opponent');
     if (name==='random'||name==='tactical') return null;
-    if (name==='champion'||name==='challenger572') return start(model,ctx.data,ctx.pool,ctx.model,config);
+    if (name==='champion'||name==='challenger572'||name==='run_0563') return start(model,ctx.data,ctx.pool,ctx.model,config);
     if (name==='attack') {
         const agent=new Defender(model,1,'cpu',null,{executable:forecast.executable,mixInference:true});
         await agent.receive(-1,'ready');
@@ -54,8 +56,8 @@ function configure(ctx,config,draw) {
     }
 }
 
-function evaluate(games,stage,opponent,attempt=0) {
-    const expected=schedule(stage,opponent,attempt);
+function evaluate(games,stage,opponent,attempt=0,base) {
+    const expected=schedule(stage,opponent,attempt,base);
     if (games.length!==expected.length||games.some((r,i)=>!Object.keys(expected[i]).every(k=>expected[i][k]===r[k])||
         ![0,0.5,1].includes(r.score)||!Number.isInteger(r.confirmed)||r.confirmed<0))
         throw Error('invalid or incomplete assignments');

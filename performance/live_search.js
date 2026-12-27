@@ -147,6 +147,18 @@ class LivePlayer extends Resident {
                     } else record.reason=result;
                 }
             }
+            if (config.endgame && view.phase==='move'&&!record.eligible && msg.options.length>1 && config.endgame(view)) {
+                const deadline=started+Math.min(config.decisionMs,config.gameMs-spent);
+                const commands=[...new Set([command,...msg.options.map(o=>o.command)])];
+                record.update=weighted.update(view,Math.min(started+config.rebuildMs,deadline));
+                record.worlds=weighted.worlds.length;
+                config.audit?.(view,weighted.worlds,command,record);
+                const choice=await config.review(runners,view,{commands},config,deadline,record,0);
+                if (choice) {
+                    command=commands[choice];
+                    record.reason='endgame';
+                }
+            }
             if (profile) {
                 record.detail=attribution(view,teacher,msg.command,command,record);
                 if (!decision) record.detail.agreement=null;

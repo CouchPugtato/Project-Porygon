@@ -38,6 +38,33 @@ function splitLog(view) {
     return result;
 }
 
+const reversible=new Set(['Cramorant','Minior','Morpeko','Mimikyu','Eiscue','Terapagos']);
+
+function publicChanges(view) {
+    const species=new Map(),forms=new Map(),abilities=new Map(),traced=new Set();
+    const log=view.log.filter(line=>{
+        const [,event,who='',detail='']=line.split('|');
+        const id=key(who);
+        if (event==='switch'||event==='drag') {
+            species.set(id,Dex.species.get(detail.split(',')[0]));
+            abilities.delete(id);
+            if (!forms.get(id)?.permanent) forms.delete(id);
+        }
+        if (event==='-ability' && line.split('|').includes('[from] ability: Trace') && !who.startsWith(view.side)) {
+            if (!Object.values(species.get(id)?.abilities??{}).includes('Trace')||!Dex.abilities.get(detail).exists) return true;
+            traced.add(id);
+            abilities.set(id,Dex.toID(detail));
+            return false;
+        }
+        if (event!=='detailschange'&&event!=='-formechange') return true;
+        const form=Dex.species.get(detail.split(',')[0]);
+        if (!form.exists||!reversible.has(form.baseSpecies)||species.get(id)?.baseSpecies!==form.baseSpecies) return true;
+        forms.set(id,{form,permanent:event==='detailschange'});
+        return false;
+    });
+    return {log,forms,abilities,traced};
+}
+
 function evidence(view) {
     const mons=new Map(),conditions=new Map(),damage=[];
     let turn=0,move=null;
@@ -95,6 +122,8 @@ function evidence(view) {
             }
             if (id==='encore') m.encore=m.last;
             if (id==='disable') m.disabled=Dex.toID(value);
+            if (id==='typechange') m.types=value.split('/');
+            if (id==='syrupbomb' && move?.id===id) m.syrupSource=move.name;
             if (id==='healblock') m.healTurns=move?.id==='psychicnoise'?2:5;
             m.volatile.set(id,turn);
         }
@@ -145,8 +174,23 @@ function conditions(battle,info) {
     }
 }
 
-function hydrate(battle,mon,own,observed,entry,rng) {
+function hydrate(battle,mon,own,observed,entry,rng,changes) {
     const active=mon.position<2;
+    const id=own?.ident??observed?.key;
+    const change=changes?.forms.get(id);
+    if (change) {
+        const {form,permanent}=change;
+        if (form.baseSpecies!==mon.species.baseSpecies||!mon.setSpecies(form)) throw new Unsupported('unresolved form');
+        if (permanent) {
+            mon.baseSpecies=form;
+            mon.baseAbility=mon.ability=Dex.toID(form.abilities[0]);
+            mon.details=mon.getUpdatedDetails();
+        }
+    }
+    if (!own && (change||changes?.abilities.has(id))) {
+        mon.ability=changes.abilities.get(id)??mon.ability;
+        mon.abilityState=battle.initEffectState({id:mon.ability,target:mon});
+    }
     mon.isActive=mon.isStarted=active;
     mon.newlySwitched=false;
     if (active) mon.side.active[mon.position]=mon;
@@ -171,7 +215,9 @@ function hydrate(battle,mon,own,observed,entry,rng) {
         }
     }
     if (!mon.hp) {
-        if (active) throw new Unsupported('empty active slot');
+        if (active&&!changes) throw new Unsupported('empty active slot');
+        // showdowns pass choice still needs the original slot
+        mon.isActive=mon.isStarted=false;
         mon.fainted=true;
         mon.status='fnt';
     }
@@ -180,7 +226,7 @@ function hydrate(battle,mon,own,observed,entry,rng) {
     if (mon.status==='tox') mon.statusState.stage=0;
     if (entry) for (const slot of mon.moveSlots) slot.pp=Math.max(0,slot.pp-(entry.uses[slot.id]??0));
     if (mon.terastallized) mon.apparentType=mon.terastallized;
-    if (!active) return;
+    if (!active||mon.fainted) return;
     if (!entry) throw new Unsupported('missing active identity');
     if (entry.transformed || entry.form && entry.form!==mon.species.id) throw new Unsupported('unresolved active form');
     mon.activeTurns=Math.max(1,battle.turn-entry.entry);
@@ -192,6 +238,22 @@ function hydrate(battle,mon,own,observed,entry,rng) {
     if (entry.chain && entry.lastTurn===battle.turn-1)
         mon.volatiles.stall=battle.initEffectState({id:'stall',target:mon,counter:3**Math.min(entry.chain,6),duration:1});
     for (const [id,start] of entry.volatile) {
+        if (changes && id==='typechange') {
+            if (!entry.types.every(t=>t==='???'||Dex.types.get(t).exists)||!mon.setType(entry.types,true))
+                throw new Unsupported('unresolved type');
+            continue;
+        }
+        if (changes && id==='saltcure') {
+            mon.volatiles[id]=battle.initEffectState({id,target:mon});
+            continue;
+        }
+        if (changes && id==='syrupbomb') {
+            // the speed drop ends when the attacker leaves the field
+            const source=battle.sides.flatMap(side=>side.pokemon).find(p=>p.fullname===entry.syrupSource);
+            if (!source||source.position>=2) throw new Unsupported('missing syrup source');
+            mon.volatiles[id]=battle.initEffectState({id,target:mon,source,duration:Math.max(1,4-battle.turn+start)});
+            continue;
+        }
         if (id==='slowstart') {
             if (mon.ability!==id) throw new Unsupported('inconsistent slow start');
             mon.abilityState.counter=Math.max(1,5-(battle.turn-start-1));
@@ -235,9 +297,11 @@ function construct(view,facts,info,sets,rng) {
             for (const [i,mon] of side.pokemon.entries()) {
                 const p=side.id===view.side?own[i]:null;
                 const id=p?p.ident:order[i];
-                hydrate(battle,mon,p,p?null:known.get(id),info.mons.get(id),rng);
+                hydrate(battle,mon,p,p?null:known.get(id),info.mons.get(id),rng,info.changes);
             }
             side.pokemonLeft=side.pokemon.filter(m=>m.hp).length;
+            if (info.changes && side.active.some(m=>m.fainted) && side.pokemon.slice(2).some(m=>m.hp))
+                throw new Unsupported('missing replacement');
             side.totalFainted=6-side.pokemonLeft;
             if (side.pokemon.some(m=>m.terastallized)) for (const m of side.pokemon) m.canTerastallize=null;
             side.clearChoice();
@@ -246,6 +310,7 @@ function construct(view,facts,info,sets,rng) {
         battle.requestState='move';
         const me=battle.getSide(view.side);
         for (const [i,p] of me.active.entries()) {
+            if (p.fainted) continue;
             const req=view.request.active[i];
             if (req.moves.length!==p.moveSlots.length) throw new Unsupported('locked moves');
             for (const [j,m] of req.moves.entries()) {
@@ -257,6 +322,7 @@ function construct(view,facts,info,sets,rng) {
             p.maybeTrapped=!!req.maybeTrapped;
         }
         for (const p of me.foe.active) {
+            if (p.fainted) continue;
             battle.runEvent('DisableMove',p);
             battle.runEvent('TrapPokemon',p);
             battle.runEvent('MaybeTrapPokemon',p);
@@ -273,5 +339,5 @@ function construct(view,facts,info,sets,rng) {
         return position;
     } finally {battle.destroy();}
 }
-module.exports={Unsupported,hpFor,splitLog,evidence,construct};
+module.exports={Unsupported,hpFor,splitLog,evidence,construct,publicChanges};
 

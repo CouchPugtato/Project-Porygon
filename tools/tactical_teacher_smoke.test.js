@@ -1,7 +1,26 @@
 'use strict';
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const {aggregateGames, closeGame} = require('./tactical_teacher_smoke');
+const {aggregateGames, closeGame, playGame} = require('./tactical_teacher_smoke');
+
+test('a capacity interruption drains the opposite decision before worker shutdown', async () => {
+    const sim = require('../external/pokemon-showdown/dist/sim');
+    let finished = false;
+    const agentFactory = () => [0, 1].map(side => ({
+        async start() {}, send() {}, terminate() {}, async close() {},
+        async nextMessage() {
+            if (!side) throw Error('intervention capacity pause');
+            await new Promise(resolve => setTimeout(resolve, 30));
+            finished = true;
+            return {command: 'default'};
+        },
+    }));
+    const result = await playGame(sim, {format: 'gen9randomdoublesbattle', seed: 58001,
+        battle_timeout_seconds: 5, tactical_teacher: false}, 0, {agentFactory, opponent: 'historical'});
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /intervention capacity pause/);
+    assert.equal(finished, true);
+});
 
 function game(overrides = {}) {
     return {status: 'completed', coverage: {

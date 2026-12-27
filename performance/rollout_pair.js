@@ -57,7 +57,8 @@ class Continuation {
             index=msg.options.findIndex(o=>o.command===override);
             if (index<0 && msg.command!==override) throw new InvalidBranch('outside legal shortlist');
         } else {
-            if (this.response!=='raw') index=decide(this.board,view.request,msg,this.data,this.response??'defense')?.index??-1;
+            if (typeof this.response==='function') index=this.response(this.board,view.request,msg,this.data);
+            else if (this.response!=='raw') index=decide(this.board,view.request,msg,this.data,this.response??'defense')?.index??-1;
         }
         if (index>=0) this.worker.send('pick '+this.slot+' '+n+' '+index);
         const {command,action,action2}=index<0?msg:msg.options[index];

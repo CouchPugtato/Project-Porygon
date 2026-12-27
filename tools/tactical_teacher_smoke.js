@@ -130,10 +130,12 @@ async function playGame(sim, config, index, {opponent = 'parent', matchedTeams =
     const agents = agentFactory(config, seeds, teacherSide, opponent, observe);
     let timeout;
     let game;
+    let players = [];
+    let expires;
     try {
         const work = (async () => {
             await Promise.all(agents.filter(Boolean).map(agent => agent.start()));
-            const players = [streams.p1, streams.p2].map((stream, side) =>
+            players = [streams.p1, streams.p2].map((stream, side) =>
                 agents[side] ? drivePlayer(stream, agents[side], battleId, names[side], config.format,
                     side === teacherSide && audit ? action => audit.propose(action) : null) :
                     driveRandom(stream, seeds.random));
@@ -182,18 +184,24 @@ async function playGame(sim, config, index, {opponent = 'parent', matchedTeams =
             }
             return game;
         })();
-        game = await Promise.race([work, new Promise((_, reject) => {
+        expires = new Promise((_, reject) => {
             timeout = setTimeout(() => reject(new Error('battle timeout')), config.battle_timeout_seconds * 1000);
-        })]);
+        });
+        game = await Promise.race([work, expires]);
     } catch (error) {
         game = {index, status: 'failed', teacher_side: teacherSide === 0 ? 'a' : 'b',
             error: limitUtf8(error.stack || error.message, 16384).text};
     } finally {
-        clearTimeout(timeout);
-        try { await closeGame(streams, agents.filter(Boolean)); }
-        catch (error) {
+        try {
+            await closeGame(streams, agents.filter(Boolean));
+            // a failed decision can leave the other player inside a resident rollout
+            // drain it after closing the streams before the caller releases the workers
+            if (game?.status === 'failed') await Promise.race([Promise.allSettled(players), expires]);
+        } catch (error) {
             game = {...game, index, status: 'failed',
                 cleanup_error: limitUtf8(error.stack || error.message, 16384).text};
+        } finally {
+            clearTimeout(timeout);
         }
     }
     return game;

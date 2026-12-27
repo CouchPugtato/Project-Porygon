@@ -1,128 +1,508 @@
 'use strict';
 
-const fs=require('node:fs/promises');
-const os=require('node:os');
-const {start}=require('./live_search');
-const {verified}=require('./native');
-const {profile,reliable}=require('./live_trial');
-const {resources,parallel}=require('./scheduler');
-const {battleCapacity,interruption}=require('./intervention_trial');
-const {schedule,opponentFor,configure,evaluate}=require('./decision_suite');
-const {reviewer}=require('./depth_review');
-const {root}=require('./decision_audit');
-const {validate}=require('./belief_audit');
-const {freeze}=require('./matched_scale');
-const {inputs}=require('./curve_live');
-const {acquireRunLock}=require('../tools/counterfactual_rollout');
-const {publish,digest}=require('../tools/entity_trial');
-const {resume}=require('../tools/entity_scale');
-const {hashFile}=require('../tools/tactical_teacher_smoke');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const { Worker, workerData, parentPort } = require('node:worker_threads');
+const { start } = require('./live_search');
+const { verified } = require('./native');
+const { profile, reliable } = require('./live_trial');
+const { resources, parallel } = require('./scheduler');
+const { battleCapacity, interruption } = require('./intervention_trial');
+const { schedule, opponentFor, configure, evaluate } = require('./decision_suite');
+const { reviewer } = require('./depth_review');
+const { root } = require('./decision_audit');
+const { validate } = require('./belief_audit');
+const { freeze } = require('./matched_scale');
+const { inputs } = require('./curve_live');
+const { acquireRunLock } = require('../tools/counterfactual_rollout');
+const { publish, digest } = require('../tools/entity_trial');
+const { resume } = require('../tools/entity_scale');
+const { hashFile } = require('../tools/tactical_teacher_smoke');
+const champions = require('./champions');
 
-const dir='models/diagnostics/run_0574_review';
-const variants=[
-    {width:5,samples:4,limit:3},
-    {width:8,samples:4,limit:3},
-    {width:8,samples:8,limit:2},
+const reviewDirectory = 'models/diagnostics/run_0574_review';
+const variants = [
+    { width: 5, samples: 4, limit: 3 },
+    { width: 8, samples: 4, limit: 3 },
+    { width: 8, samples: 8, limit: 2 },
 ];
-const path=(attempt,stage,opponent)=>dir+'/'+attempt+'_'+stage+'_'+opponent;
+const fast = {
+    dir: 'models/diagnostics/run_0576_fast_review',
+    base: 620000000,
+    attempt: 0,
+    settings: { width: 8, samples: 4, limit: 2, margin: 0.01, finalists: 1, reuse: true, ms: 1750 },
+};
+const isolated = { ...fast, dir: 'models/diagnostics/run_0576_isolated_review', isolated: true };
+const adaptive = {
+    dir: 'models/diagnostics/run_0577_adaptive_review',
+    base: fast.base,
+    attempt: 1,
+    isolated: true,
+    settings: { ...fast.settings, limit: 2, endgame: 1, mix: true, diverse: true },
+};
+const forecasts = ['learned', 'mixed', 'risk'].map((name, attempt) => ({
+    name,
+    dir: 'models/diagnostics/run_058' + (4 + attempt) + '_' + name + '_reply',
+    base: 870000000,
+    attempt,
+    reference: 'run_0577',
+    isolated: true,
+    settings: { ...adaptive.settings, replyMode: name },
+}));
+const budgets = ['balanced', 'expanded'].map((name, attempt) => {
+    const budget = { opening: 1 + attempt, middle: 1 + attempt, extra: 2 + 2 * attempt };
+    return {
+        name,
+        dir: 'models/diagnostics/run_058' + attempt + '_' + name + '_search_v2',
+        base: 680000000,
+        attempt,
+        reference: 'run_0577',
+        isolated: true,
+        settings: { ...adaptive.settings, limit: budget.opening + budget.middle, budget },
+    };
+});
+
+const savedScreens = [
+    'b79956aac64a10dd194bc96fd7b9b945150eb99ed596cab41487aaf14c02b5aa',
+    'f1403d172facdedd7bf0bc9a01a15c6ce7b0841bea9c9bef22a7f6b01ded0510',
+];
+
+async function archivedScreen(trial, draws, plan) {
+    const archiveDirectory = trial.dir.replace(/_v2$/, '');
+    const file = archiveDirectory + '/plan.json';
+    if (
+        !(await fs.stat(file).catch((error) => {
+            if (error.code !== 'ENOENT') throw error;
+        }))
+    )
+        return null;
+    const archivedPlan = await verified(file);
+    if (
+        digest(archivedPlan) !== savedScreens[trial.attempt] ||
+        digest(archivedPlan.trial) !== digest({ ...trial, dir: archiveDirectory }) ||
+        archivedPlan.priority !== plan.priority ||
+        archivedPlan.champion !== plan.champion ||
+        archivedPlan.replies !== plan.replies ||
+        digest(archivedPlan.files.slice(1)) !== digest(plan.files.slice(1))
+    )
+        throw Error('different archived screening policy');
+    return { dir: archiveDirectory, id: digest([archivedPlan, champions.archived, draws]) };
+}
+
+async function isolatedGames(args) {
+    const stopped = new Int32Array(new SharedArrayBuffer(4));
+    const tasks = [0, 1].map((slot) =>
+        new Promise((resolve, reject) => {
+            const worker = new Worker(__filename, { workerData: { ...args, slot, stopped } });
+            let games;
+            worker.once('message', (rows) => {
+                games = rows;
+            });
+            worker.once('error', reject);
+            worker.once('exit', (code) =>
+                code || !games ? reject(Error('battle worker stopped without results')) : resolve(games)
+            );
+        }).catch((error) => {
+            Atomics.store(stopped, 0, 1);
+            throw error;
+        })
+    );
+    const results = await Promise.allSettled(tasks);
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    return results.flatMap((result) => result.value);
+}
 
 function brief(records) {
-    return records.map(({ms,turn,reason,eligible,worlds,native,rollouts,reference,choice,review,update,changed})=>
-        ({ms,turn,reason,eligible,worlds,native,rollouts,reference,choice,review,update:{effective:update?.effective},changed}));
+    return records.map(
+        ({
+            ms: elapsedMs,
+            turn,
+            reason,
+            eligible,
+            worlds,
+            native,
+            rollouts,
+            reference,
+            choice,
+            review,
+            update,
+            changed,
+        }) => ({
+            ms: elapsedMs,
+            turn,
+            reason,
+            eligible,
+            worlds,
+            native,
+            rollouts,
+            reference,
+            choice,
+            review,
+            update: { effective: update?.effective },
+            changed,
+        })
+    );
 }
 
-function assess(games,stage,opponent,attempt) {
-    const score=evaluate(games,stage,opponent,attempt);
-    const stats=profile(games);
-    const control=games.every(g=>g.control.length)?profile(games.map(g=>({...g,records:g.control}))):null;
-    const reviews=games.flatMap(g=>g.records.map(r=>r.review).filter(Boolean));
-    const changed=reviews.filter(r=>r.reason==='changed').length;
-    const reasons=Object.fromEntries(Object.entries(Object.groupBy(reviews,r=>r.reason)).map(([k,v])=>[k,v.length]));
-    const clean=r=>reliable(r)&&!r.reasons.deadline&&!r.reasons['invalid branch']&&r.p95Ms<1500;
-    const valid=clean(stats)&&(!control||clean(control))&&changed>0&&games.some(g=>g.checked);
-    const advance=valid&&(stage==='screen'?score.score>0.5:stage==='confirm'&&score.clearedDirect);
-    return {stats,control,score,changed,reasons,valid,advance};
+function assess(games, stage, opponent, attempt, base) {
+    const score = evaluate(games, stage, opponent, attempt, base);
+    const stats = profile(games);
+    const control = games.every((game) => game.control.length)
+        ? profile(games.map((game) => ({ ...game, records: game.control })))
+        : null;
+    const reviews = games.flatMap((game) => game.records.map((record) => record.review).filter(Boolean));
+    const changed = reviews.filter((review) => review.reason === 'changed').length;
+    const reasons = Object.fromEntries(
+        Object.entries(Object.groupBy(reviews, (review) => review.reason)).map(([reason, reviewsForReason]) => [
+            reason,
+            reviewsForReason.length,
+        ])
+    );
+    const meetsRuntimeLimits = (stats) =>
+        reliable(stats) && !stats.reasons.deadline && !stats.reasons['invalid branch'] && stats.p95Ms < 1500;
+    const valid =
+        meetsRuntimeLimits(stats) &&
+        (!control || meetsRuntimeLimits(control)) &&
+        changed > 0 &&
+        games.some((game) => game.checked);
+    const advance = valid && (stage === 'screen' ? score.score > 0.5 : stage === 'confirm' && score.clearedDirect);
+    return { stats, control, score, changed, reasons, valid, advance };
 }
 
-async function run(attempt,stage,opponent='champion') {
-    const draws=schedule(stage,opponent,attempt);
-    const qualification=await verified(root+'/confirmation/agreement.json');
+async function run(attempt, stage, opponent = 'champion', trial) {
+    if (trial && trial.attempt !== attempt) throw Error('wrong challenger assignment');
+    const directory = trial?.dir ?? reviewDirectory;
+    const stageDirectory = (trialIndex, stageName, opponentName) =>
+        directory + '/' + trialIndex + '_' + stageName + '_' + opponentName;
+    const settings = { ...(trial?.settings ?? variants[attempt]) };
+    const draws = schedule(stage, opponent, attempt, trial?.base);
+    const qualification = await verified(root + '/confirmation/agreement.json');
     if (!qualification.qualified) throw Error('independent reference has not qualified');
-    const ctx=opponent==='challenger572'?await require('./advice_trial').setup():await inputs(true);
-    const files=await Promise.all([__filename,...['./decision_suite','./depth_review','./decision_audit',
-        './weighted_search','./live_search','./forecast_player','./defense_match'].map(k=>require.resolve(k))].map(hashFile));
-    const plan={variants,files,reference:digest(qualification),champion:ctx.manifest.reference??ctx.manifest.source.reference};
-    const target=path(attempt,stage,opponent);
-    const id=digest([plan,ctx.id,draws]);
-    await fs.mkdir(target,{recursive:true});
-    const lock=await acquireRunLock(dir);
+    const context = opponent === 'challenger572' ? await require('./advice_trial').setup() : await inputs(true);
+    const files = await Promise.all(
+        [
+            __filename,
+            ...[
+                './decision_suite',
+                './depth_review',
+                './decision_audit',
+                './weighted_search',
+                './live_search',
+                './forecast_player',
+                './defense_match',
+            ].map((modulePath) => require.resolve(modulePath)),
+        ].map(hashFile)
+    );
+    const plan = {
+        variants,
+        files,
+        reference: digest(qualification),
+        champion: context.manifest.reference ?? context.manifest.source.reference,
+    };
+    const baseline = trial?.reference ? await champions.reference(context, trial.reference) : null;
+    if (baseline) {
+        plan.previous = plan.champion;
+        plan.champion = baseline.id;
+        plan.policy = baseline.name;
+        plan.priority = await hashFile(require.resolve('./priority_search'));
+        plan.registry = await hashFile(require.resolve('./champions'));
+    }
+    if (settings.replyMode) {
+        const source = context.manifest.source ?? context.manifest;
+        settings.opponent = await require('./opponent_review').loadForecast(digest(source), baseline, plan);
+    } else if (trial?.attempt === 2) {
+        const { dir: studentDirectory, sizes } = require('./student_trial');
+        if (!sizes.includes(trial.studentCount)) throw Error('unknown student size');
+        const source = await verified(studentDirectory + '/plan.json');
+        const report = await verified(studentDirectory + '/report_' + trial.studentCount + '.json');
+        if (
+            source.context !== (context.manifest.source ? digest(context.manifest.source) : context.id) ||
+            report.id !== source.id ||
+            !report.passed ||
+            !report.holdout?.passed ||
+            !report.validation?.passed ||
+            !report.model
+        )
+            throw Error('student has no verified holdout');
+        settings.student = report.model;
+        plan.student = digest(report);
+        plan.encoder = await hashFile(require.resolve('./search_student'));
+    }
+    if (trial) {
+        const source = require('./rebuild_trial').dir;
+        const audits = await Promise.all(
+            ['saved', 'fresh'].map((stage) => verified(source + '/' + stage + '.json'))
+        );
+        if (
+            audits.some(
+                (audit, auditIndex) =>
+                    audit.count !== [1000, 500][auditIndex] ||
+                    audit.regressed ||
+                    !(audit.reasons.passed / audit.count >= 0.9)
+            )
+        )
+            throw Error('reconstruction audit unavailable or regressed');
+        if (
+            audits.some(
+                (audit) =>
+                    !champions.matches(
+                        context.manifest.source ? digest(context.manifest.source) : context.id,
+                        audit.context
+                    )
+            )
+        )
+            throw Error('different reconstruction context');
+        Object.assign(plan, {
+            trial,
+            audits: audits.map((audit) => digest(audit)),
+            scorers: context.manifest.hashes ?? context.manifest.source.hashes,
+            replies: await hashFile(require.resolve('./reply_mix')),
+        });
+    }
+    const pool = trial ? { ...context.pool, rebuild: true } : context.pool;
+    const archive = settings.budget && stage === 'screen' ? await archivedScreen(trial, draws, plan) : null;
+    if (settings.budget) plan.screenSource = savedScreens[attempt];
+    const target = stageDirectory(attempt, stage, opponent);
+    const experimentId = digest([plan, context.id, draws]);
+    await fs.mkdir(target, { recursive: true });
+    const worker = workerData?.stopped ? workerData : null;
+    if (worker && worker.id !== experimentId) throw Error('worker source mismatch');
+    const lock = worker ? null : await acquireRunLock(directory);
     try {
-        await freeze(dir+'/plan.json',plan);
-        if (stage!=='screen') {
-            const prior=stage==='confirm'?'screen':'confirm';
-            const report=await verified(path(attempt,prior,'champion')+'/report.json');
-            if (!report.advance||report.protocol!==digest(plan)) throw Error('previous stage did not qualify');
+        if (!worker) await freeze(directory + '/plan.json', plan);
+        if (stage !== 'screen') {
+            const prior = stage === 'confirm' ? 'screen' : 'confirm';
+            const report = await verified(stageDirectory(attempt, prior, 'champion') + '/report.json');
+            if (!report.advance || report.protocol !== digest(plan)) throw Error('previous stage did not qualify');
         }
-        const gate=await resources(require('./trial.json'));
-        const begin=Date.now(),deadline=begin+6900000;
-        const check=async()=>{
-            await battleCapacity(gate.gate,deadline);
-            if (os.freemem()<4*1024**3) throw Error('insufficient available memory');
+        const gate = await resources(require('./trial.json'));
+        const startedAtMs = Date.now(),
+            deadline = worker?.deadline ?? startedAtMs + 6900000;
+        const check = async () => {
+            if (worker && Atomics.load(worker.stopped, 0)) throw Error('other battle worker failed');
+            await battleCapacity(gate.gate, deadline);
+            if (os.freemem() < 4 * 1024 ** 3) throw Error('insufficient available memory');
         };
-        const games=[];
-        let computed=0;
-        const jobs=Array.from({length:Math.ceil(draws.length/24)},(_,k)=>k);
-        await parallel(jobs,2,gate,deadline,async(k,lane)=>{
-            const batch=draws.slice(24*k,24*k+24);
-            for (let i=0;i<3;i++) {
-                const group=batch.filter(d=>d.lane===i);
-                const file=target+'/'+k+'_'+i+'.json';
-                const state=await resume(file,digest([id,k,i]),{games:[]});
-                while (state.games.length<group.length) {
-                    await lane.check();
-                    const config={...ctx.config,check},control={...ctx.config,check};
-                    const agent=await start(ctx.parents[i],ctx.data,ctx.pool,ctx.model,config);
-                    let other;
-                    try {
-                        other=await opponentFor(ctx,opponent,i,control);
-                        for (let j=state.games.length;j<group.length;j++) {
-                            await check();
-                            const draw=group[j];
-                            config.seed=draw.search;
-                            config.review=reviewer(ctx.pool,variants[attempt]);
-                            configure(ctx,control,draw);
-                            let checked=0;
-                            config.audit=k===0&&j<2?(view,worlds,cmd)=>{
-                                for (const world of worlds) {validate(view,world,cmd);checked++;}
-                            }:undefined;
-                            const now=performance.now();
-                            const match=await (draw.reverse?other:agent).game(0,null,'native',draw.seed,draw.index,
-                                other?'historical':opponent,draw.reverse?agent:other);
-                            const score=(1+match.result.reward*(draw.reverse?-1:1))/2;
-                            state.games.push({...draw,checked,seconds:(performance.now()-now)/1000,score,
-                                confirmed:match.choice_rejections.length,records:brief(agent.records),control:brief(other?.records??[])});
-                            computed++;
-                            await publish(file,state);
+        const games = [];
+        let computed = 0;
+        const jobs = Array.from({ length: Math.ceil(draws.length / 24) }, (_, blockIndex) => blockIndex).filter(
+            (blockIndex) => !worker || blockIndex % 2 === worker.slot
+        );
+        const total = worker
+            ? jobs.reduce((totalGames, blockIndex) => totalGames + Math.min(24, draws.length - 24 * blockIndex), 0)
+            : draws.length;
+        if (trial?.isolated && !worker) {
+            const results = await isolatedGames({ attempt, stage, opponent, trial, id: experimentId, deadline });
+            games.push(...results);
+        } else {
+            // completed games need no simulator or capacity reservation
+            const pending = [];
+            for (const blockIndex of jobs) {
+                const batch = draws.slice(24 * blockIndex, 24 * blockIndex + 24);
+                for (let laneIndex = 0; laneIndex < 3; laneIndex++) {
+                    const group = batch.filter((draw) => draw.lane === laneIndex);
+                    const file = target + '/' + blockIndex + '_' + laneIndex + '.json';
+                    const state = await resume(file, digest([experimentId, blockIndex, laneIndex]), { games: [] });
+                    if (archive && !state.games.length) {
+                        const prior = await resume(
+                            archive.dir +
+                                '/' +
+                                attempt +
+                                '_screen_champion/' +
+                                blockIndex +
+                                '_' +
+                                laneIndex +
+                                '.json',
+                            digest([archive.id, blockIndex, laneIndex]),
+                            { games: [] }
+                        );
+                        if (prior.games.length) {
+                            state.games = prior.games;
+                            state.archived = { source: archive.id, count: prior.games.length };
+                            await publish(file, state);
                         }
-                    } catch(e) {
-                        if (!e.message.includes(interruption)) throw e;
-                    } finally {await Promise.all([agent.close(),other?.close()]);}
-                }
-                games.push(...state.games);
-                if (games.length%24===0||games.length===draws.length) {
-                    const elapsed=(Date.now()-begin)/1000;
-                    console.log(games.length+'/'+draws.length,'elapsed',Math.round(elapsed)+'s','eta',
-                        computed?Math.round(elapsed*(draws.length-games.length)/computed)+'s':'pending');
+                    }
+                    if (state.games.length === group.length) games.push(...state.games);
+                    else pending.push({ blockIndex, laneIndex, group, file, state });
                 }
             }
-        });
-        games.sort((a,b)=>a.index-b.index||a.reverse-b.reverse||a.lane-b.lane);
-        const report={id,protocol:digest(plan),attempt,stage,opponent,...assess(games,stage,opponent,attempt)};
-        await freeze(target+'/report.json',report);
-        console.log(report.score,report.changed,report.reasons,report.stats.p95Ms,report.valid,report.advance);
-    } finally {await lock.release();}
+            if (games.length) console.log('restored', games.length + '/' + total, 'games');
+            await parallel(
+                pending,
+                worker ? 1 : 2,
+                gate,
+                deadline,
+                async ({ blockIndex, laneIndex, group, file, state }, lane) => {
+                    while (state.games.length < group.length) {
+                        await lane.check();
+                        const config = { ...context.config, check },
+                            control = { ...context.config, check };
+                        if (settings.endgame) config.endgame = require('./reply_mix').endgame;
+                        const agent = await start(
+                            context.parents[laneIndex],
+                            context.data,
+                            pool,
+                            context.model,
+                            config
+                        );
+                        let opponentAgent;
+                        try {
+                            const againstChampion = baseline && opponent === 'champion';
+                            opponentAgent = await opponentFor(
+                                againstChampion ? { ...context, pool: baseline.pool } : context,
+                                opponent,
+                                laneIndex,
+                                control
+                            );
+                            for (let gameIndex = state.games.length; gameIndex < group.length; gameIndex++) {
+                                await check();
+                                const draw = group[gameIndex];
+                                config.seed = draw.search;
+                                config.review = reviewer(pool, settings);
+                                configure(context, control, draw);
+                                if (againstChampion) champions.begin(control, baseline, draw.search);
+                                let checked = 0;
+                                config.audit = (view, worlds, command) => {
+                                    if (settings.reuse) config.reviewWorlds = { view, worlds };
+                                    if (blockIndex === 0 && gameIndex < 2)
+                                        for (const world of worlds) {
+                                            validate(view, world, command);
+                                            checked++;
+                                        }
+                                };
+                                const startedAt = performance.now();
+                                const match = await (draw.reverse ? opponentAgent : agent).game(
+                                    0,
+                                    null,
+                                    'native',
+                                    draw.seed,
+                                    draw.index,
+                                    opponentAgent ? 'historical' : opponent,
+                                    draw.reverse ? agent : opponentAgent
+                                );
+                                const score = (1 + match.result.reward * (draw.reverse ? -1 : 1)) / 2;
+                                state.games.push({
+                                    ...draw,
+                                    checked,
+                                    seconds: (performance.now() - startedAt) / 1000,
+                                    score,
+                                    confirmed: match.choice_rejections.length,
+                                    records: brief(agent.records),
+                                    control: brief(opponentAgent?.records ?? []),
+                                });
+                                computed++;
+                                await publish(file, state);
+                            }
+                        } catch (error) {
+                            if (!error.message.includes(interruption)) throw error;
+                        } finally {
+                            await Promise.all([agent.close(), opponentAgent?.close()]);
+                        }
+                    }
+                    games.push(...state.games);
+                    if (games.length % 24 === 0 || games.length === total) {
+                        const elapsed = (Date.now() - startedAtMs) / 1000;
+                        console.log(
+                            worker ? 'worker ' + worker.slot : 'all',
+                            games.length + '/' + total,
+                            'elapsed',
+                            Math.round(elapsed) + 's',
+                            'eta',
+                            computed ? Math.round((elapsed * (total - games.length)) / computed) + 's' : 'pending'
+                        );
+                    }
+                }
+            );
+        }
+        if (worker) return parentPort.postMessage(games);
+        games.sort(
+            (left, right) => left.index - right.index || left.reverse - right.reverse || left.lane - right.lane
+        );
+        const report = {
+            id: experimentId,
+            protocol: digest(plan),
+            attempt,
+            stage,
+            opponent,
+            ...assess(games, stage, opponent, attempt, trial?.base),
+        };
+        if (trial) {
+            const rows = games.flatMap((game) => game.records.map((record) => record.review).filter(Boolean));
+            if (settings.opponent) {
+                const total = (metric) => rows.reduce((sum, review) => sum + (review[metric] ?? 0), 0);
+                const count = total('forecasts');
+                if (!count) throw Error('no opponent forecasts');
+                report.forecasts = {
+                    count,
+                    uncertainty: total('uncertainty') / count,
+                    threats: total('threats'),
+                    extra: total('extra'),
+                };
+            }
+            if (settings.budget) {
+                const groups = Object.groupBy(rows, (review) => review.plan.phase);
+                report.allocation = Object.fromEntries(
+                    Object.entries(groups).map(([phase, items]) => [
+                        phase,
+                        {
+                            reviews: items.length,
+                            changes: items.filter((review) => review.reason === 'changed').length,
+                            extraSamples: items.reduce((sum, review) => sum + (review.extra ?? 0), 0),
+                            depths: Object.fromEntries(
+                                Object.entries(Object.groupBy(items, (review) => review.plan.depth)).map(
+                                    ([depth, depthReviews]) => [depth, depthReviews.length]
+                                )
+                            ),
+                        },
+                    ])
+                );
+            }
+            if ((settings.opponent || settings.budget) && opponent === 'champion') {
+                const reviewedEndgame = games.some((game) => game.control.some((record) => record.review?.late));
+                if (!reviewedEndgame) throw Error('missing champion reviews');
+            }
+            const average = (key) =>
+                rows.reduce((sum, review) => sum + (review[key] ?? 0), 0) / Math.max(1, rows.length);
+            report.review = {
+                count: rows.length,
+                reused: rows.filter((review) => review.reused).length,
+                branches: average('branches'),
+                screenMs: average('screenMs'),
+                confirmMs: average('confirmMs'),
+                elapsedMs: average('elapsedMs'),
+            };
+        }
+        await freeze(target + '/report.json', report);
+        console.log(report.score, report.changed, report.reasons, report.stats.p95Ms, report.valid, report.advance);
+    } finally {
+        await lock?.release();
+    }
 }
-if (require.main===module) run(Number(process.argv[2]),process.argv[3],process.argv[4]).catch(e=>{
-    console.error(e.stack.slice(0,1500));process.exitCode=1;
-});
-module.exports={assess,variants};
+const selected = new Map([
+    ['fast', fast],
+    ['isolated', isolated],
+    ['adaptive', adaptive],
+    ...budgets.concat(forecasts).map((trial) => [trial.name, trial]),
+]).get(process.argv[2]);
+const trial =
+    process.argv[2] === 'student'
+        ? {
+              dir: 'models/diagnostics/run_0579_student_review',
+              attempt: 2,
+              base: fast.base,
+              isolated: true,
+              studentCount: Number(process.argv[5]),
+              settings: { ...fast.settings, width: 12, limit: 3 },
+          }
+        : selected;
+if (require.main === module && workerData?.stopped) {
+    const { attempt, stage, opponent, trial } = workerData;
+    run(attempt, stage, opponent, trial).catch((error) => {
+        throw error;
+    });
+} else if (require.main === module)
+    run(trial?.attempt ?? Number(process.argv[2]), process.argv[3], process.argv[4], trial).catch((error) => {
+        console.error(error.stack.slice(0, 1500));
+        process.exitCode = 1;
+    });
+module.exports = { assess, variants, run, fast, adaptive, budgets, forecasts };

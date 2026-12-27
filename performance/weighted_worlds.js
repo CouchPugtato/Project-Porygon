@@ -8,7 +8,7 @@ const {nextSeed}=require('../tools/planner_beliefs');
 const {restorePosition}=require('../tools/position_simulator');
 const {digest}=require('../tools/entity_trial');
 const {proposal}=require('./live_worlds');
-const {construct,evidence,Unsupported}=require('./observed_board');
+const {construct,evidence,Unsupported,publicChanges}=require('./observed_board');
 const {damage}=require('./turn_search');
 
 function consistent(set,mon) {
@@ -77,9 +77,15 @@ class WeightedWorlds {
         return !known.size && !validateHypotheticalTeam(sets.map(r=>r.set));
     }
     update(view,deadline) {
-        const facts=observeBeliefs(view);
-        if (this.last===facts.information_sha256) return this.stats;
-        this.last=facts.information_sha256;
+        const changes=this.pool.rebuild?publicChanges(view):null;
+        const observed=changes?{...view,log:changes.log}:view;
+        const facts=observeBeliefs(observed);
+        if (changes) for (const mon of facts.opponent.pokemon) {
+            if (changes.traced.has(mon.key)) mon.ability='trace';
+        }
+        const identity=changes?digest(view):facts.information_sha256;
+        if (this.last===identity) return this.stats;
+        this.last=identity;
         const old=this.worlds;
         this.worlds=[];
         const stats=this.stats={retained:0,generated:0,attempts:0,missing:0,reasons:{},effective:0};
@@ -91,7 +97,8 @@ class WeightedWorlds {
         stats.missing=facts.opponent.pokemon.filter(m=>!this.pool.bySpecies.has(m.species)).length;
         const seen=new Set();
         try {
-            const info=evidence(view);
+            const info=evidence(observed);
+            info.changes=changes;
             const retained=old.slice().sort((a,b)=>b.weight-a.weight).slice(0,4);
             for (let i=0;i<32 && this.worlds.length<8 && performance.now()<deadline;i++) {
                 stats.attempts++;

@@ -194,5 +194,5 @@ async function main(goal,offset=0) {
 }
 
 if (require.main===module) main(Number(process.argv[2]),Number(process.argv[3]??0)).catch(e=>{console.error(e.stack);process.exitCode=1;});
-module.exports={root,protocol,order,summarize,candidates};
+module.exports={root,protocol,order,summarize,candidates,collect};
 

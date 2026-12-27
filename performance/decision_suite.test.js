@@ -4,6 +4,12 @@ const test=require('node:test');
 const assert=require('node:assert/strict');
 const {schedule,opponents,evaluate}=require('./decision_suite');
 
+test('a fresh experiment rejects results from the prior seed range',()=>{
+    const rows=schedule('screen','champion').map(r=>({...r,score:1,confirmed:0}));
+    assert.throws(()=>evaluate(rows,'screen','champion',0,620000000));
+    assert.throws(()=>schedule('screen','champion',0,-1));
+});
+
 test('development teams match and confirmation seeds remain independent',()=>{
     assert.deepEqual(schedule('screen','champion'),schedule('screen','champion',2));
     const seeds=new Set();

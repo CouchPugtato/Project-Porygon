@@ -6,8 +6,9 @@ const path = require('node:path');
 const {randomInt} = require('node:crypto');
 const {BattleStream, getPlayerStreams} = require('../external/pokemon-showdown/dist/sim');
 const {drivePlayer} = require('./counterfactual_rollout');
-const {inputs} = require('../performance/curve_live');
-const {start} = require('../performance/live_search');
+const champions = require('../performance/champions');
+const {resources} = require('../performance/scheduler');
+const os = require('node:os');
 
 const format = 'gen9randomdoublesbattle';
 const room = 'battle-' + format + '-1';
@@ -50,18 +51,23 @@ function connectLocal() {
 let game;
 
 async function play(match, context) {
-    const {parents, data, pool, model, config} = context;
+    const {policy, limits} = context;
     const seed = randomInt(1, 2147483647);
-    const bot = await start(parents[0], data, pool, model, {...config, seed, check: async () => {}});
+    const check = async () => {
+        await limits.gate.waitForCapacity(() => !match.finished);
+        if (os.freemem() < 4 * 1024 ** 3) throw Error('memory reserve exhausted');
+    };
+    await check();
+    const bot = await champions.player(context, match.lane, seed, check);
     try {
         const player = bot.player(0, seed);
         await player.start();
         const streams = getPlayerStreams(new BattleStream());
         match.streams = streams;
         // separate player streams for private requests and damage rolls
-        const opponent = drivePlayer(streams.p2, player, room, 'Porygon', format);
+        const opponent = drivePlayer(streams[match.side], player, room, 'Porygon', format);
         const human = async () => {
-            for await (const chunk of streams.p1) {
+            for await (const chunk of streams[match.side === 'p1' ? 'p2' : 'p1']) {
                 if (chunk.startsWith('|request|')) {
                     const request = JSON.parse(chunk.slice(9));
                     if (!request) continue;
@@ -74,9 +80,15 @@ async function play(match, context) {
             }
         };
         const result = Promise.all([opponent, human()]);
-        await streams.omniscient.write(`>start {"formatid":"${format}"}\n>player p1 {"name":"Trainer"}\n>player p2 {"name":"Porygon"}`);
-        await result;
+        const names = match.side === 'p1' ? ['Porygon','Trainer'] : ['Trainer','Porygon'];
+        await streams.omniscient.write(`>start {"formatid":"${format}"}\n>player p1 {"name":"${names[0]}"}\n>player p2 {"name":"${names[1]}"}`);
+        const [outcome] = await result;
+        const summary = {format, policy: policy.name, id: policy.id, lane: match.lane, side: match.side,
+            result: outcome.result.result, forfeit: !!match.forfeit, decisions: bot.records.length,
+            reviews: bot.records.filter(r => r.review).length, rated: false, trainingEligible: false};
+        if (context.save) await context.save(summary);
         console.log('Finished', bot.records.length, 'decisions');
+        return summary;
     } finally {
         await bot.close();
     }
@@ -90,7 +102,9 @@ function attach(response, context) {
         for (const line of game.history) response.write(line);
         return;
     }
+    const index = context.index++;
     const match = game = {
+        lane: index % context.ctx.parents.length, side: index % 2 ? 'p1' : 'p2',
         response, history: [], turn: 0,
         send(message) {
             const line = 'data: ' + JSON.stringify(message) + '\n\n';
@@ -125,9 +139,12 @@ async function serve(req, res, context) {
         }
         const [id, command, turn] = data.split('|');
         if (id !== room || !game?.streams || game.finished) return res.writeHead(409).end();
-        if (command === '/forfeit') await game.streams.omniscient.write('>forcewin p2');
+        if (command === '/forfeit') {
+            game.forfeit = true;
+            await game.streams.omniscient.write('>forcewin ' + game.side);
+        }
         else if (+turn === game.turn && /^\/choose [a-z0-9 ,\-]+$/i.test(command)) {
-            await game.streams.p1.write(command.slice(8));
+            await game.streams[game.side === 'p1' ? 'p2' : 'p1'].write(command.slice(8));
         }
         return res.writeHead(204).end();
     }
@@ -141,10 +158,36 @@ async function serve(req, res, context) {
     fs.createReadStream(local).pipe(res);
 }
 
-process.env.OMP_NUM_THREADS = '1';
-inputs(true).then(context => {
+function results(records, policy) {
+    const games = records.filter(r => r.id === policy.id && r.format === format && r.rated === false &&
+        r.trainingEligible === false && ['win', 'draw', 'loss'].includes(r.result));
+    const completed = games.filter(r => !r.forfeit);
+    const wins = completed.filter(r => r.result === 'win').length;
+    const draws = completed.filter(r => r.result === 'draw').length;
+    return {policy: policy.name, games: completed.length, wins, draws, losses: completed.length - wins - draws,
+        forfeits: games.length - completed.length, score: completed.length ? (wins + draws / 2) / completed.length : null};
+}
+
+async function main(name, reportOnly) {
+    process.env.OMP_NUM_THREADS = '1';
+    const context = await champions.load(name);
+    context.limits = await resources(require('../performance/trial.json'));
+    const directory = path.resolve('models/diagnostics/exhibition');
+    await fs.promises.mkdir(directory, {recursive: true});
+    const ledger = path.join(directory, context.policy.name + '.jsonl');
+    const records = fs.existsSync(ledger) ? fs.readFileSync(ledger,'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+    if (reportOnly) return console.log('Unrated local games', results(records, context.policy));
+    context.index = records.length;
+    context.save = async summary => {
+        await fs.promises.appendFile(ledger, JSON.stringify({...summary, time: new Date().toISOString()}) + '\n');
+        records.push(summary);
+        console.log('Unrated local games', results(records, context.policy));
+    };
     http.createServer((req, res) => serve(req, res, context).catch(error => {
         console.error(error);
         res.destroy();
-    })).listen(8765, '127.0.0.1', () => console.log(origin));
-});
+    })).listen(8765, '127.0.0.1', () => console.log(context.policy.name, origin));
+}
+if (require.main === module) main(process.argv.slice(2).find(arg => arg !== '--results'), process.argv.includes('--results'))
+    .catch(error => {console.error(error); process.exitCode = 1;});
+module.exports = {play, results};
