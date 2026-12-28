@@ -1,8 +1,6 @@
 'use strict';
 
 const os = require('node:os');
-const { stat } = require('node:fs/promises');
-const { setTimeout: delay } = require('node:timers/promises');
 const { Worker, workerData, parentPort } = require('node:worker_threads');
 const { once } = require('node:events');
 const { load } = require('./champions');
@@ -23,9 +21,8 @@ function workerCount(requested, processors = os.availableParallelism()) {
     return count;
 }
 
-async function serve({ source, deadline, cancelled, candidates }) {
-    const context = await load(candidates ? 'run_0591' : 'run_0577');
-    const evaluator = candidates ? require('./candidate_audit') : audit;
+async function serve({ source, deadline, cancelled }) {
+    const context = await load('run_0577');
     const { gate } = await resources(require('./trial.json'));
     const active = () => Date.now() < deadline && !Atomics.load(cancelled, 0);
     async function check() {
@@ -36,7 +33,7 @@ async function serve({ source, deadline, cancelled, candidates }) {
     parentPort.on('message', async draw => {
         try {
             await check();
-            const result = await evaluator.evaluate(context, draw, source.collectionId, check);
+            const result = await audit.evaluate(context, draw, source.collectionId, check);
             parentPort.postMessage({ index: draw.i, result });
         } catch (error) {
             parentPort.postMessage({ error });
@@ -44,29 +41,21 @@ async function serve({ source, deadline, cancelled, candidates }) {
     });
 }
 
-async function run(count, requestedWorkers, replay = false, candidates = false) {
+async function run(count, requestedWorkers, replay = false) {
     const workers = workerCount(requestedWorkers);
     if (!Number.isInteger(count) || count < 1 || count > 1000) throw Error('invalid decision count');
-    const collection = candidates ? require('./candidate_positions') : positions;
-    const evaluator = candidates ? require('./candidate_audit') : audit;
-    const source = candidates ? await candidateSource(collection) : await verified(collection.directory + '/report_1000.json');
-    const modules = candidates ? ['./candidate_audit', './strategic_audit', './reply_mix'] :
-        ['./strategic_audit', './strategic_features'];
+    const source = await verified(positions.directory + '/report_1000.json');
+    const modules = ['./strategic_audit', './strategic_features'];
     const auditId = digest([source, ...await Promise.all(modules.map(name => hashFile(require.resolve(name))))]);
-    const replayPrefix = candidates ? 'scratch/candidate_audit_' : 'scratch/audit_';
-    const directory = replay ? replayPrefix + workers + '_' + count : evaluator.directory;
-    const draws = candidates ? collection.draws.slice(0, count) :
-        Array.from({ length: count }, (_, index) => positions.schedule(index));
+    const directory = replay ? 'scratch/audit_' + workers + '_' + count : audit.directory;
+    const draws = Array.from({ length: count }, (_, index) => positions.schedule(index));
     const started = Date.now();
     const cancelled = new Int32Array(new SharedArrayBuffer(4));
-    const options = { workerData: { source, cancelled, candidates, deadline: started + 6900000 } };
+    const options = { workerData: { source, cancelled, deadline: started + 6900000 } };
     const pool = [];
     let computed = 0;
     try {
-        const rows = await stage(directory, auditId, draws, async (draw, check, lane) => {
-            if (candidates) {
-                await waitForPosition(collection.directory + '/' + draw.i + '.json', options.workerData.deadline, check);
-            }
+        const rows = await stage(directory, auditId, draws, async (draw, _check, lane) => {
             const worker = pool[lane] ??= new Worker(__filename, options);
             const reply = once(worker, 'message');
             worker.postMessage(draw);
@@ -79,19 +68,13 @@ async function run(count, requestedWorkers, replay = false, candidates = false) 
         const invalid = {};
         for (const row of rows) {
             if (replay) {
-                const saved = await verified(evaluator.directory + '/' + row.draw.i + '.json');
+                const saved = await verified(audit.directory + '/' + row.draw.i + '.json');
                 if (digest(row) !== digest(saved)) throw Error('different decision at ' + row.draw.i);
             }
             const reason = row.result.invalid;
             if (reason) invalid[reason] = (invalid[reason] ?? 0) + 1;
         }
         const valid = rows.filter(row => !row.result.invalid).length;
-        if (candidates && count === 1000) {
-            const filename = collection.directory + '/report_1000.json';
-            await waitForPosition(filename, options.workerData.deadline);
-            const report = await verified(filename);
-            if (report.collectionId !== source.collectionId || report.count !== count) throw Error('different collection');
-        }
         await freeze(directory + '/report_' + count + '.json', { auditId, source, count, valid, invalid });
         console.log({ workers, count, computed, valid, replay, seconds: (Date.now() - started) / 1000 });
     } finally {
@@ -100,30 +83,12 @@ async function run(count, requestedWorkers, replay = false, candidates = false) 
     }
 }
 
-async function waitForPosition(filename, deadline, check) {
-    while (Date.now() < deadline) {
-        try {
-            await stat(filename);
-            return;
-        } catch (error) {
-            if (error.code !== 'ENOENT') throw error;
-        }
-        await check?.();
-        await delay(3000);
-    }
-    throw Error('timed out waiting for ' + filename);
-}
-
-async function candidateSource(collection) {
-    const { ctx, policy } = await load('run_0591');
-    const collectionId = digest([ctx.id, policy.id, collection.draws, await hashFile(require.resolve('./candidate_positions'))]);
-    return { collectionId, champion: policy.id, context: ctx.id };
-}
-
 if (require.main === module) {
+    if (process.argv.slice(2).some(argument => argument.startsWith('--') && argument !== '--replay'))
+        throw Error('expected a decision count, optional worker count and optional --replay');
     const job = workerData ? serve(workerData) :
         run(Number(process.argv[2] ?? 1000), process.argv[3]?.startsWith('--') ? undefined : process.argv[3],
-            process.argv.includes('--replay'), process.argv.includes('--candidates'));
+            process.argv.includes('--replay'));
     job.catch(error => {
         if (workerData) parentPort.postMessage({ error });
         else console.error(error);

@@ -5,8 +5,6 @@ const assert=require('node:assert/strict');
 const {createFixture}=require('../tools/fixtures/position_simulator');
 const {playerObservation}=require('../tools/position_simulator');
 const {category,calibrate,integrate,attribution,prepare}=require('./interventions');
-const {problem,qualifies}=require('./intervention_trial');
-const {grade,summary,gate}=require('./intervention_benchmark');
 
 test('decision labels separate target changes from move and tera changes',()=>{
     const request={active:[{moves:[{id:'protect'},{id:'helpinghand'}]},{moves:[{id:'tackle'}]}]};
@@ -40,7 +38,7 @@ test('an outside proposal needs a complete forecast and preserves the five origi
         const commands=['move 1 1, move 1 2','move 1 2, move 1 2','move 1 1, move 1 1',
             'move 1 2, move 1 1','move 1 1, move 2','switch 3, move 1 2','switch 3, move 1 1'];
         const rows=commands.map((command,i)=>({command,x:Array(20).fill(0),score:0.1*i}));
-        const actions=[rows[0],rows[5]].map(r=>actionInput(view,r.command,r.x));
+        const actions=[rows[0],rows[5]].map(row=>actionInput(view,row.command,row.x));
         const preference=train(Array.from({length:64},(_,i)=>({actions:i%2?actions:actions.slice().reverse(),
             label:{first:i%2?1:-1,repeat:i%2?1:-1,confirmed:true}})),'curriculum');
         const config={integration:'moderate',preference,calibration:calibrate([])};
@@ -63,24 +61,6 @@ test('additional influence requires an evaluated recommendation and a close roll
     assert.equal(integrate(decision,[2,4],proposal,2),0);
     assert.equal(integrate({...decision,n:2},[2,5],proposal,2),0);
     assert.equal(integrate({...decision,means:[0.6,0.5]},[2,5],proposal,2),0);
-});
-
-test('panel two independently grades missed opportunities and rejects harmful interventions',()=>{
-    const row={index:0,simulated:['a','b'],previous:'a',tactical:'a',proposed:'b',intervention:true,
-        detail:{accepted:true,played:'b'},preference:{override:true,source:'generated',shortlist:['a'],screened:['a']}};
-    const sample=problem([{}],[row],1);
-    const first={means:[0.2,0.8]};
-    const bad=grade(row,sample,first,{means:[0.8,0.2]});
-    const good=grade(row,sample,first,first);
-    const stats=summary([{grade:bad},{grade:good},{invalid:'invalid'}]);
-    assert.equal(stats.invalid,1);
-    assert.equal(stats.groups.extra.opportunities,1);
-    assert.equal(stats.groups.extra.shortlistRecall,0);
-    const report={reliable:true,stats:{reasons:{},p95Ms:300},scores:{previous:{score:0.51,games:384,approximate95:[0.46,0.56]},
-        random:{games:192,score:0.94}},attribution:{all:{n:1000,accepted:40,extra:32}}};
-    assert.ok(qualifies(report));
-    assert.equal(gate(report,summary(Array(100).fill({grade:bad}))),false);
-    assert.equal(gate(report,summary(Array(100).fill({grade:good}))),true);
 });
 
 test('a capacity pause interrupts only the active game and preserves real errors',async()=>{

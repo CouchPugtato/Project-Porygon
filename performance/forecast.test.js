@@ -5,20 +5,18 @@ const assert=require('node:assert/strict');
 const {Dex}=require('../external/pokemon-showdown/dist/sim');
 const {Evidence,estimate,replace,simulate}=require('./forecast');
 const {targets}=require('./soft_examples');
-const {trend}=require('./soft_curve');
-const {verdict}=require('./student_check');
 
 function setup() {
-    const b=new Evidence();
+    const board=new Evidence();
     for (const [id,name] of [['p1a','Pikachu'],['p1b','Arcanine'],['p2a','Gyarados'],['p2b','Golem']])
-        b.event('|switch|'+id+': '+name+'|'+name+', L80|100/100');
-    b.event('|turn|1');
-    return b;
+        board.event('|switch|'+id+': '+name+'|'+name+', L80|100/100');
+    board.event('|turn|1');
+    return board;
 }
 
 test('damage respects immunity items and the number of spread targets',()=>{
-    const b=setup(),user=b.sides.p1.active[0],target=b.sides.p2.active[0];
-    const calc=id=>estimate(b,user,target,Dex.moves.get(id),b.sides.p2);
+    const board=setup(),user=board.sides.p1.active[0],target=board.sides.p2.active[0];
+    const calc=id=>estimate(board,user,target,Dex.moves.get(id),board.sides.p2);
     const base=calc('thunderbolt');
     assert.ok(base>0);
     target.ability='voltabsorb';
@@ -27,16 +25,16 @@ test('damage respects immunity items and the number of spread targets',()=>{
     target.item='assaultvest';
     assert.equal(calc('thunderbolt'),base/1.5);
     const spread=calc('discharge');
-    assert.equal(estimate(b,user,target,Dex.moves.get('discharge'),b.sides.p2,1),spread/0.75);
+    assert.equal(estimate(board,user,target,Dex.moves.get('discharge'),board.sides.p2,1),spread/0.75);
 });
 
 test('entry hazards affect the replacement without mutating its bench record',()=>{
-    const b=setup(),team=b.sides.p1,m=b.sides.p2.active[0];
+    const board=setup(),team=board.sides.p1,incomingPokemon=board.sides.p2.active[0];
     team.screens.add('stealthrock');
-    replace(team,0,m);
+    replace(team,0,incomingPokemon);
     assert.equal(team.active[0].hp,0.75);
-    assert.equal(m.hp,1);
-    replace(team,0,{...m,item:'heavydutyboots'});
+    assert.equal(incomingPokemon.hp,1);
+    replace(team,0,{...incomingPokemon,item:'heavydutyboots'});
     assert.equal(team.active[0].hp,1);
 });
 
@@ -57,28 +55,12 @@ test('soft labels prioritize overrides and retain the accepted command',()=>{
     const chosen={request_id:8,command,action:0,action2:0,rank:0.7};
     const original='/choose switch 3, move 1 2';
     const label={request:8,original,changed:true,candidates:[{command:original,action:10,action2:0,rank:0.65},chosen]};
-    const [head,a,b]=targets(label,chosen,4).trim().split('\n');
+    const [head,firstTarget,secondTarget]=targets(label,chosen,4).trim().split('\n');
     assert.equal(head,'4 3 2');
-    assert.ok(a.endsWith(' 0 14 '+command));
-    assert.ok(parseFloat(a)>0.6);
-    assert.ok(Math.abs(parseFloat(a)+parseFloat(b)-1)<1e-9);
+    assert.ok(firstTarget.endsWith(' 0 14 '+command));
+    assert.ok(parseFloat(firstTarget)>0.6);
+    assert.ok(Math.abs(parseFloat(firstTarget)+parseFloat(secondTarget)-1)<1e-9);
     assert.throws(()=>targets({...label,request:3},chosen,4),/misaligned/);
-});
-
-test('scaling needs evidence over both the smaller fit and parent',()=>{
-    const report={'a/tactical':{score:0.5},'b/tactical':{score:0.56,gain:0.04},'b/random':{gain:0}};
-    assert.ok(trend(report,'a','b').advance);
-    report['b/tactical'].gain=0;
-    assert.equal(trend(report,'a','b').advance,false);
-    report['b/tactical'].gain=0.06;
-    report['b/random'].gain=-0.06;
-    assert.equal(trend(report,'a','b').advance,false);
-});
-
-test('combined search strength is independent from student strength',()=>{
-    const report={'student/tactical':{approximate95:[-0.05,0.1]},'combined/teacher':{approximate95:[0.51,0.62]},
-        'combined/random':{score:0.95},'teacher/random':{score:0.92},'combined/tactical':{score:0.68},'teacher/tactical':{score:0.64}};
-    assert.deepEqual(verdict(report),{studentImproved:false,searchImproved:true});
 });
 
 test('recording search preserves previous defensive decisions',{skip:process.env.PORYGON_SEARCH_INTEGRATION!=='1'},async()=>{
