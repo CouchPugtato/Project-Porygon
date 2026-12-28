@@ -49,6 +49,15 @@ const forecasts = ['learned', 'mixed', 'risk'].map((name, attempt) => ({
     isolated: true,
     settings: { ...adaptive.settings, replyMode: name },
 }));
+const strategicTrials = ['breadth', 'matchups', 'matrix'].map((name, attempt) => ({
+    name,
+    dir: 'models/diagnostics/run_059' + (1 + attempt) + '_' + name + '_review',
+    base: 1100000000,
+    attempt,
+    reference: 'run_0577',
+    isolated: true,
+    settings: { ...adaptive.settings, strategy: name },
+}));
 const budgets = ['balanced', 'expanded'].map((name, attempt) => {
     const budget = { opening: 1 + attempt, middle: 1 + attempt, extra: 2 + 2 * attempt };
     return {
@@ -207,7 +216,11 @@ async function run(attempt, stage, opponent = 'champion', trial) {
         plan.priority = await hashFile(require.resolve('./priority_search'));
         plan.registry = await hashFile(require.resolve('./champions'));
     }
-    if (settings.replyMode) {
+    const strategic = settings.strategy ? require('./strategic_search') : null;
+    if (strategic) {
+        const source = context.manifest.source ?? context.manifest;
+        await require('./strategic_check').qualify(digest(source), baseline, settings, plan);
+    } else if (settings.replyMode) {
         const source = context.manifest.source ?? context.manifest;
         settings.opponent = await require('./opponent_review').loadForecast(digest(source), baseline, plan);
     } else if (trial?.attempt === 2) {
@@ -347,6 +360,7 @@ async function run(attempt, stage, opponent = 'champion', trial) {
                         );
                         let opponentAgent;
                         try {
+                            if (strategic) strategic.trackActions(agent, config, settings.valueModel);
                             const againstChampion = baseline && opponent === 'champion';
                             opponentAgent = await opponentFor(
                                 againstChampion ? { ...context, pool: baseline.pool } : context,
@@ -358,7 +372,8 @@ async function run(attempt, stage, opponent = 'champion', trial) {
                                 await check();
                                 const draw = group[gameIndex];
                                 config.seed = draw.search;
-                                config.review = reviewer(pool, settings);
+                                if (strategic) strategic.beginSearch(context, pool, config, settings);
+                                else config.review = reviewer(pool, settings);
                                 configure(context, control, draw);
                                 if (againstChampion) champions.begin(control, baseline, draw.search);
                                 let checked = 0;
@@ -428,6 +443,19 @@ async function run(attempt, stage, opponent = 'champion', trial) {
         };
         if (trial) {
             const rows = games.flatMap((game) => game.records.map((record) => record.review).filter(Boolean));
+            if (strategic) {
+                const additional = rows.filter((review) => review.strategic);
+                const matrices = additional.filter((review) => review.matrixResult);
+                report.strategic = {
+                    reviews: additional.length,
+                    changed: additional.filter((review) => review.reason === 'changed').length,
+                    matrices: matrices.length,
+                    matrixChanges: matrices.filter((review) => review.reason === 'changed').length,
+                    deadlines: additional.filter((review) => review.reason.includes('deadline')).length,
+                };
+                if (stage !== 'field' && (!report.strategic.changed || (settings.strategy === 'matrix' && !matrices.length)))
+                    throw Error('experimental review was inactive');
+            }
             if (settings.opponent) {
                 const total = (metric) => rows.reduce((sum, review) => sum + (review[metric] ?? 0), 0);
                 const count = total('forecasts');
@@ -457,7 +485,7 @@ async function run(attempt, stage, opponent = 'champion', trial) {
                     ])
                 );
             }
-            if ((settings.opponent || settings.budget) && opponent === 'champion') {
+            if ((settings.opponent || settings.budget || strategic) && opponent === 'champion') {
                 const reviewedEndgame = games.some((game) => game.control.some((record) => record.review?.late));
                 if (!reviewedEndgame) throw Error('missing champion reviews');
             }
@@ -482,7 +510,7 @@ const selected = new Map([
     ['fast', fast],
     ['isolated', isolated],
     ['adaptive', adaptive],
-    ...budgets.concat(forecasts).map((trial) => [trial.name, trial]),
+    ...budgets.concat(forecasts, strategicTrials).map((trial) => [trial.name, trial]),
 ]).get(process.argv[2]);
 const trial =
     process.argv[2] === 'student'
@@ -505,4 +533,4 @@ if (require.main === module && workerData?.stopped) {
         console.error(error.stack.slice(0, 1500));
         process.exitCode = 1;
     });
-module.exports = { assess, variants, run, fast, adaptive, budgets, forecasts };
+module.exports = { assess, variants, run, fast, adaptive, budgets, forecasts, strategicTrials };

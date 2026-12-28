@@ -112,7 +112,7 @@ async function sample(context, draw, rows, prior, check) {
 }
 
 async function main() {
-    const context = await load();
+    const context = await load('run_0577');
     const source = await verified(gamesDirectory + '/report.json');
     if (source.context !== context.ctx.id || source.champion !== context.policy.id || source.teams !== 1200)
         throw Error('unexpected source');

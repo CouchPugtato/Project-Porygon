@@ -111,7 +111,7 @@ async function collect(context, draw, check) {
     }
 }
 
-async function stage(directory, collectionId, draws, work) {
+async function stage(directory, collectionId, draws, work, concurrency = 2) {
     await fs.mkdir(directory, { recursive: true });
     const lock = await acquireRunLock(directory);
     const startedAt = Date.now();
@@ -123,7 +123,7 @@ async function stage(directory, collectionId, draws, work) {
         );
         const blocks = await parallel(
             jobs,
-            2,
+            concurrency,
             await resources(require('./trial.json')),
             startedAt + 6900000,
             async (group, lane) => {
@@ -140,7 +140,7 @@ async function stage(directory, collectionId, draws, work) {
                         }))
                     ) {
                         await check();
-                        await freeze(file, { id: collectionId, draw, result: await work(draw, check) });
+                        await freeze(file, { id: collectionId, draw, result: await work(draw, check, lane.index) });
                         newGames++;
                     }
                     const game = await verified(file);
@@ -169,7 +169,7 @@ async function stage(directory, collectionId, draws, work) {
 }
 
 async function main() {
-    const context = await load();
+    const context = await load('run_0577');
     const draws = Array.from({ length: 600 }, (_, gameIndex) => assignment(gameIndex));
     const collectionId = digest([context.ctx.id, context.policy.id, draws, await hashFile(__filename)]);
     const games = await stage(gamesDirectory, collectionId, draws, (draw, check) => collect(context, draw, check));
