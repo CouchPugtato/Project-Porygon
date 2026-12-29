@@ -4,11 +4,10 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const { load, player } = require('./champions');
 const { start } = require('./forecast_player');
-const { verified } = require('./native');
 const { freeze } = require('./matched_scale');
-const { parallel, resources } = require('./scheduler');
+const { parallel, resources, adaptiveWidth, bounds } = require('./scheduler');
 const { acquireRunLock, inferenceSeed } = require('../tools/counterfactual_rollout');
-const { digest } = require('../tools/entity_trial');
+const { digest, publish, read } = require('../tools/entity_trial');
 const { hashFile } = require('../tools/tactical_teacher_smoke');
 const { canonical } = require('./expanded_actions');
 
@@ -111,39 +110,51 @@ async function collect(context, draw, check) {
     }
 }
 
-async function stage(directory, collectionId, draws, work, concurrency = 2) {
+async function stage(directory, collectionId, draws, work, concurrency = require('./throughput.json').collectionWorkers) {
+    bounds(concurrency, 12, 'collection workers');
     await fs.mkdir(directory, { recursive: true });
     const lock = await acquireRunLock(directory);
     const startedAt = Date.now();
     let completed = 0,
         newGames = 0;
     try {
-        const jobs = Array.from({ length: Math.ceil(draws.length / 6) }, (_, blockIndex) =>
-            draws.slice(blockIndex * 6, blockIndex * 6 + 6)
+        if (new Set(draws.map(draw => draw.i)).size !== draws.length ||
+            draws.some(draw => !Number.isSafeInteger(draw.i) || draw.i < 0)) throw Error('invalid collection indices');
+        const groupSize = Math.min(6, Math.max(1, Math.floor(draws.length / concurrency)));
+        const jobs = Array.from({ length: Math.ceil(draws.length / groupSize) }, (_, blockIndex) =>
+            draws.slice(blockIndex * groupSize, (blockIndex + 1) * groupSize)
         );
+        const options = require('./throughput.json');
+        const limits = await resources(options);
+        limits.adaptive = adaptiveWidth(concurrency, options);
         const blocks = await parallel(
             jobs,
             concurrency,
-            await resources(require('./trial.json')),
+            limits,
             startedAt + 6900000,
             async (group, lane) => {
                 async function check() {
                     await lane.check();
-                    if (os.freemem() < 4 * 1024 ** 3) throw Error('memory reserve exhausted');
+                    if (os.freemem() < limits.reserve) throw Error('memory reserve exhausted');
                 }
                 const results = [];
                 for (const draw of group) {
                     const file = directory + '/' + draw.i + '.json';
-                    if (
-                        !(await fs.stat(file).catch((error) => {
-                            if (error.code !== 'ENOENT') throw error;
-                        }))
-                    ) {
+                    const saved = await fs.readFile(file, 'utf8').catch(error => {
+                        if (error.code !== 'ENOENT') throw error;
+                        return null;
+                    });
+                    let game;
+                    if (saved === null) {
                         await check();
-                        await freeze(file, { id: collectionId, draw, result: await work(draw, check, lane.index) });
+                        game = { id: collectionId, draw, result: await work(draw, check, lane.slot) };
+                        await publish(file, game);
                         newGames++;
+                    } else {
+                        const record = JSON.parse(saved);
+                        if (!record || digest(record.state) !== record.checksum) throw Error('invalid record ' + file);
+                        game = record.state;
                     }
-                    const game = await verified(file);
                     if (game.id !== collectionId || digest(game.draw) !== digest(draw))
                         throw Error('wrong game or collection');
                     results.push(game);
@@ -171,8 +182,15 @@ async function stage(directory, collectionId, draws, work, concurrency = 2) {
 async function main() {
     const context = await load('run_0577');
     const draws = Array.from({ length: 600 }, (_, gameIndex) => assignment(gameIndex));
-    const collectionId = digest([context.ctx.id, context.policy.id, draws, await hashFile(__filename)]);
-    const games = await stage(gamesDirectory, collectionId, draws, (draw, check) => collect(context, draw, check));
+    const saved = await read(gamesDirectory + '/report.json');
+    const currentId = digest([context.ctx.id, context.policy.id, draws, await hashFile(__filename)]);
+    if (saved && (digest(saved.state) !== saved.checksum || saved.state.context !== context.ctx.id ||
+        saved.state.champion !== context.policy.id)) throw Error('incompatible opponent collection');
+    const collectionId = saved?.state.id ?? currentId;
+    const games = await stage(gamesDirectory, collectionId, draws, (draw, check) => {
+        if (collectionId !== currentId) throw Error('missing archived game ' + draw.i);
+        return collect(context, draw, check);
+    });
     const teams = new Set();
     const counts = { train: 0, validation: 0, confirmation: 0 };
     for (const { draw, result } of games) {

@@ -1,0 +1,10 @@
+{
+    "run": "parallel_pipeline_check",
+    "seconds": 600,
+    "maxWorkers": 12,
+    "jobs": [
+        { "kind": "train", "priority": 2, "seeds": 6, "seed": 781000000, "decisions": 256 },
+        { "kind": "collect", "priority": 2, "games": 8, "seed": 791000000, "opponent": "random" },
+        { "kind": "evaluate", "priority": 3, "games": 8, "seed": 792000000, "opponent": "champion" }
+    ]
+}

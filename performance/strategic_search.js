@@ -162,7 +162,7 @@ function beginSearch(context, pool, config, settings) {
         const review = record.review = { played, late, strategic: true, matrix, branches: 0, reason: 'pending' };
         try {
             const result = await expand(runners, live.reviewWorlds.worlds, view, commands, seed,
-                Math.min(deadline, started + 1250), live.check, matrix);
+                live.fixedWork ? Infinity : Math.min(deadline, started + 1250), live.check, matrix);
             Object.assign(review, result);
             review.reason = result.choice === played ? 'incumbent preferred' : 'changed';
             if (result.choice === played) return incumbent;

@@ -15,14 +15,14 @@ const now = () => performance.now() / 1000;
 
 function validate(config) {
     if (!/^[a-zA-Z0-9_]+$/.test(config.run) || typeof config.run !== 'string') throw Error('invalid run name');
-    for (const [key, limit] of Object.entries({decisions: 500000, seedWorkers: 3, evaluationWorkers: 8,
+    for (const [key, limit] of Object.entries({decisions: 500000, seedWorkers: 3, evaluationWorkers: 20,
         batch: 4, snapshotBatches: 64, seconds: 7200, gamesPerOpponent: 2000,
         trainingSeed: 1000000000, evaluationSeed: 1000000000})) bounds(config[key], limit, key);
     if (config.gamesPerOpponent % 2 || ![0,10,20,30,40,50,60,70,80,90,100].includes(config.tacticalPercent))
         throw Error('invalid side pairing or opponent fraction');
     if (!['cpu','cuda','mixed'].includes(config.backend) || (config.backend === 'cpu') !== !config.gpus.length)
         throw Error('specify gpu indices only for cuda or mixed training');
-    if (config.batch * config.seedWorkers > 8) throw Error('too many parallel games');
+    if (config.optimized !== undefined && typeof config.optimized !== 'boolean') throw Error('invalid native runtime selection');
 }
 
 async function verify(model) {
@@ -150,9 +150,13 @@ async function evaluate(plan, jobs, limits, deadline) {
 }
 
 async function main(configPath = path.join(__dirname, 'trial.json')) {
-    const config = await read(configPath);
+    const config = configPath === '--throughput'
+        ? { ...require('./trial.json'), ...require('./throughput.json'), run: 'resident_throughput_smoke',
+            seedWorkers: 3, evaluationWorkers: 8, batch: 2, optimized: true }
+        : await read(configPath);
     validate(config);
     const limits = await resources(config);
+    const runtime = config.optimized ? path.join(root, 'build-local/throughput', path.basename(executable)) : executable;
     const file = name => path.join(root, 'models/diagnostics', config.run, name);
     await fs.mkdir(file(''), {recursive: true});
     const lock = await acquireRunLock(file(''));
@@ -160,7 +164,7 @@ async function main(configPath = path.join(__dirname, 'trial.json')) {
         const source = await read(path.resolve(root, config.source));
         if (source.parents.map(p => p.seed).join() !== '46401,46402,46403') throw Error('unexpected seed set');
         const {hashes} = await identity();
-        for (const name of [executable, kernel, __filename, require.resolve('./resident'), require.resolve('./scheduler'),
+        for (const name of [runtime, kernel, __filename, require.resolve('./resident'), require.resolve('./scheduler'),
             require.resolve('../tools/entity_scale'), require.resolve('../tools/entity_teams'), require.resolve('../tools/entity_confirmation')])
             hashes[path.relative(root,name)] = await hashFile(name);
         const plan = {config, hashes, source: digest(source), devices: limits.slots, teams: source.teams,
@@ -168,7 +172,7 @@ async function main(configPath = path.join(__dirname, 'trial.json')) {
         const saved = await read(file('plan.json'));
         if (saved && digest(plan) !== digest(saved)) throw Error('run identity changed');
         if (!saved) await writeJsonAtomic(file('plan.json'), plan);
-        const ctx = {...plan, file, id: digest(plan)};
+        const ctx = {...plan, file, options: {executable: runtime}, id: digest(plan)};
         const previous = await read(file('report.json'));
         if (previous) {
             const complete = await resume(file('report.json'), ctx.id, {});

@@ -12,11 +12,11 @@ const { eligible } = require('./strategic_fit');
 const { workerCount } = require('./parallel_audit');
 
 test('offline audits stay within the configured worker budget', () => {
-    assert.equal(workerCount(undefined, 4), 1);
+    assert.equal(workerCount(undefined, 4), 2);
     assert.equal(workerCount(undefined, 32), 8);
     assert.equal(workerCount('6', 32), 6);
-    for (const invalid of [0, -2, 1.5, 'many', 9]) assert.throws(() => workerCount(invalid, 32));
-    assert.throws(() => workerCount(4, 8));
+    for (const invalid of [0, -2, 1.5, 'many', 13]) assert.throws(() => workerCount(invalid, 32));
+    assert.throws(() => workerCount(5, 8));
 });
 
 test('balanced game allocations never share a battle across splits', () => {

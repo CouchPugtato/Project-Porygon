@@ -1,0 +1,11 @@
+{
+    "initialWorkers": 6,
+    "battleWorkers": 8,
+    "collectionWorkers": 8,
+    "cpuPercent": 85,
+    "memoryPercent": 80,
+    "reserveGiB": 10,
+    "gpuPercent": 90,
+    "gpus": [],
+    "searchWorkers": 4
+}

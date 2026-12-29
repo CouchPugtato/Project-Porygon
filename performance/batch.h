@@ -16,7 +16,16 @@ typedef struct {
     double weight;
 } Coaching;
 
-int batch_update(Trial *model, Trajectory **episodes, int count, int limit, double *kl, Coaching *coach);
+typedef struct {
+    Weights *gradient;
+    Step *steps;
+    Policy *policies;
+    size_t bytes;
+    int capacity;
+} BatchBuffer;
+
+void release_batch(BatchBuffer *buffers);
+int batch_update(BatchBuffer *buffers, Trial *model, Trajectory **episodes, int count, int limit, double *kl, Coaching *coach);
 int device_open(const char *path, int mixed);
 int device_active(void);
 int device_adam(Trial *model, int count);

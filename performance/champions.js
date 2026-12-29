@@ -85,10 +85,11 @@ function begin(config, policy, seed) {
         return;
     }
     config.endgame = endgame;
-    if (policy.settings.strategy) {
-        require('./strategic_search').beginSearch(policy.context, policy.pool, config, policy.settings);
+    const settings = config.fixedWork ? { ...policy.settings, ms: 0 } : policy.settings;
+    if (settings.strategy) {
+        require('./strategic_search').beginSearch(policy.context, policy.pool, config, settings);
     } else {
-        config.review = reviewer(policy.pool, policy.settings);
+        config.review = reviewer(policy.pool, settings);
     }
     config.audit = (view, worlds) => {
         config.reviewWorlds = { view, worlds };
@@ -100,10 +101,11 @@ async function load(name = current) {
     return { ctx: context, policy: await reference(context, name) };
 }
 
-async function player({ ctx: context, policy }, lane, seed, check) {
-    const config = { ...context.config, check };
+async function player({ ctx: context, policy }, lane, seed, check, fixedWork = false) {
+    const config = { ...context.config, check, fixedWork };
     begin(config, policy, seed);
     const agent = await start(context.parents[lane], context.data, policy.pool, context.model, config);
+    if (fixedWork) require('./offline_search').configure(config);
     if (policy.settings?.strategy) {
         require('./strategic_search').trackActions(agent, config, policy.settings.valueModel);
     }

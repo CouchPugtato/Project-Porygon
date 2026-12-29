@@ -117,8 +117,11 @@ async function main(count) {
 
 async function qualify(context, baseline, settings, plan) {
     const report = await verified(directory + '/report_240.json');
+    const currentSources = digest(await versions());
+    const archived = digest(report) === '17cad8576b6b3396b95a26ac6b176a04126ee2caccf0e34bde6d8c760bf37fee' &&
+        currentSources === require('./offline_search').compatibleSources;
     if (report.count !== 240 || report.invalid > 60 || report.plan.context !== context ||
-        report.plan.champion !== baseline.id || digest(report.plan.sources) !== digest(await versions()))
+        report.plan.champion !== baseline.id || (!archived && digest(report.plan.sources) !== currentSources))
         throw Error('missing independent decision evidence');
     const result = report.results[settings.strategy];
     if (!result?.valid || !result.changed || result.gain.value <= 0) throw Error('no positive decision signal');

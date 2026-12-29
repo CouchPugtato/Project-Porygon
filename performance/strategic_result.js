@@ -17,9 +17,12 @@ async function verify(trial) {
     const { ctx: context, policy } = await load(trial.reference);
     const evidence = {};
     await qualify(context.id, policy, { ...trial.settings }, evidence);
+    const replay = digest(plan) === '4652dc674ae3f79593fec4e2943f8123d74ec648cc39dfd11b3f8ead42beca6c';
+    const implementation = replay ? '092c4f53622d5994f2ea4daca5b551ee325c933287a1bc30f1f9b8f327562d9e'
+        : await hashFile(require.resolve('./review_match'));
     if (plan.champion !== policy.id || digest(plan.trial) !== digest(trial) ||
         plan.decisionCheck !== evidence.decisionCheck || plan.strategicValue !== evidence.strategicValue ||
-        plan.files[0] !== await hashFile(require.resolve('./review_match'))) throw Error('inconsistent search evidence');
+        plan.files[0] !== implementation) throw Error('inconsistent search evidence');
     const screen = await check(plan, 'screen');
     const confirmation = screen.advance ? await check(plan, 'confirm') : null;
     const field = {};

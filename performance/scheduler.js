@@ -1,5 +1,6 @@
 'use strict';
 
+const os = require('node:os');
 const {promisify} = require('node:util');
 const {execFile} = require('node:child_process');
 const {createResourceGate} = require('../tools/counterfactual_rollout');
@@ -56,21 +57,64 @@ async function resources(options, readings = gpuReadings) {
         }
         return ready;
     }
-    return {slots, gate, available, pauses};
+    const reserve = options.reserveGiB ? bounds(options.reserveGiB, 128, 'memory reserve') * 1024 ** 3 : 0;
+    if (reserve >= os.totalmem()) throw Error('memory reserve exceeds installed memory');
+    return {slots, gate, available, pauses, reserve};
+}
+
+function utilization() {
+    let idle = 0, total = 0;
+    for (const { times } of os.cpus()) {
+        idle += times.idle;
+        total += Object.values(times).reduce((sum, value) => sum + value, 0);
+    }
+    return { idle, total, memory: 100 * (1 - os.freemem() / os.totalmem()) };
+}
+
+function adaptiveWidth(maximum, options, read = utilization) {
+    let width = Math.min(maximum, bounds(options.initialWorkers, 12, 'initial workers'));
+    let previous = read(), started = performance.now(), completed = 0, priorRate = 0, priorWidth = width;
+    let ceiling = maximum;
+    return {
+        get width() { return width; },
+        finish(units, slow = false, now = performance.now()) {
+            completed += units;
+            if (!slow && now - started < 8000) return;
+            const current = read();
+            const cpu = 100 * (1 - (current.idle - previous.idle) / Math.max(1, current.total - previous.total));
+            const rate = completed * 1000 / Math.max(1, now - started);
+            const before = width;
+            if (slow || cpu >= options.cpuPercent - 5 || current.memory >= options.memoryPercent - 3) {
+                width = Math.max(1, width - 2);
+                if (slow) ceiling = width;
+            } else if (completed >= width) {
+                if (priorRate && priorWidth < width && rate < priorRate * 1.03) {
+                    width = ceiling = priorWidth;
+                } else if (cpu < options.cpuPercent - 10) width = Math.min(ceiling, width + 1);
+            } else return;
+            priorRate = rate;
+            priorWidth = before;
+            previous = current;
+            started = now;
+            completed = 0;
+            if (before !== width) console.log('[capacity]', before, 'to', width, 'workers', cpu.toFixed(1) + '% cpu');
+        }
+    };
 }
 
 async function parallel(jobs, width, limits, deadline, work) {
-    bounds(width, 8, 'worker count');
+    bounds(width, 20, 'worker count');
     const results = new Array(jobs.length);
     let cursor = 0, failure, nextLaunch = 0;
     const active = () => !failure && Date.now() < deadline;
     async function lane(i) {
+        let started = false;
         const uuid = limits.slots[i];
         const check = async (launch = false) => {
             const start = performance.now();
             while (active()) {
                 if (await limits.gate.waitForCapacity(active) === false) break;
-                if (await limits.available(uuid)) {
+                if ((!limits.reserve || os.freemem() >= limits.reserve) && await limits.available(uuid)) {
                     if (launch) {
                         const at = Math.max(performance.now(), nextLaunch);
                         nextLaunch = at + 100;
@@ -85,9 +129,21 @@ async function parallel(jobs, width, limits, deadline, work) {
         };
         try {
             while (!failure && cursor < jobs.length) {
+                if (limits.adaptive && i >= limits.adaptive.width) {
+                    if (!active()) throw Error('experiment deadline reached');
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                    continue;
+                }
                 const index = cursor++;
-                const wait = await check(true);
-                results[index] = await work(jobs[index], {uuid, check, wait, index});
+                const wait = await check(!limits.adaptive || !started);
+                started = true;
+                results[index] = await work(jobs[index], {uuid, check, wait, index, slot: i});
+                if (limits.adaptive) {
+                    const rows = results[index];
+                    const slow = rows.some(row => [row.records, row.control].some(records => records?.some(record =>
+                        [record.reason, record.review?.reason].some(reason => reason?.includes('deadline')))));
+                    limits.adaptive.finish(rows.length, slow);
+                }
             }
         } catch (error) {
             failure ??= error;
@@ -107,4 +163,4 @@ function profile(rows, seconds) {
         worker_seconds: Object.fromEntries(['collection','inference','update','storage','wait','gpu'].map(k => [k,sum(k)]))};
 }
 
-module.exports = {resources, bounds, parallel, profile};
+module.exports = {resources, bounds, parallel, profile, utilization, adaptiveWidth, gpuReadings};
