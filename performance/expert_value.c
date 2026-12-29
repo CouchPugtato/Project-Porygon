@@ -1,35 +1,10 @@
-#include "trial_store.h"
-#include "observation_builder.h"
-#include "runtime_protocol.h"
+#include "value_observation.h"
 #include "id_tables.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 enum { MAX_BATCH = 32 };
-
-static int read_view(Decision *decision, RawBattleState *state) {
-    raw_battle_state_init(state, 1);
-    memset(decision, 0, sizeof(*decision));
-    char line[65536];
-    RuntimeMessage message;
-    while (fgets(line, sizeof(line), stdin)) {
-        if (!strchr(line, '\n') || !runtime_message_parse(&message, line)) return 0;
-        if (message.type == RUNTIME_MSG_EVENT) {
-            raw_battle_state_update_from_event_line(state, message.line);
-            continue;
-        }
-        ActionMask mask;
-        if (message.type != RUNTIME_MSG_REQUEST || strlen(message.payload) >= sizeof(message.payload) - 1 ||
-            !parse_request_payload(&decision->request, message.payload, message.request_id, 1) ||
-            decision->request.team_preview || decision->request.wait ||
-            !raw_battle_state_update_from_request(state, &decision->request) ||
-            !build_action_mask_from_request(&mask, &decision->request)) return 0;
-        observation_from_raw_state(&decision->obs, state, &decision->request, &mask);
-        return 1;
-    }
-    return 0;
-}
 
 static int serve(const Trial *model, int threads, Step *steps, Decision *decisions, RawBattleState *state) {
     char header[64];
@@ -39,7 +14,7 @@ static int serve(const Trial *model, int threads, Step *steps, Decision *decisio
         char extra;
         if (sscanf(header, "%d %c", &count, &extra) != 1 || count < 1 || count > MAX_BATCH) return 0;
         for (int index = 0; index < count; index++)
-            if (!read_view(&decisions[index], state)) return 0;
+            if (!read_view(stdin, &decisions[index], state)) return 0;
         int valid = 1;
         #pragma omp parallel for num_threads(threads) schedule(static) reduction(&:valid)
         for (int index = 0; index < count; index++) {

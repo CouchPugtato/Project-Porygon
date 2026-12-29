@@ -1,11 +1,12 @@
 #include "teacher_replay.h"
+#include "value_observation.h"
 #include "id_tables.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 enum { TRAIN, VALIDATION, HOLDOUT, SPLITS, BATCH_SIZE = 32, BINS = 10 };
-typedef enum { POLICY_FIT, PREFERENCE_FIT, VALUE_FIT } Objective;
+typedef enum { POLICY_FIT, PREFERENCE_FIT, VALUE_FIT, OUTCOME_FIT } Objective;
 
 typedef struct {
     int split, pair, target[2], simulated;
@@ -57,6 +58,35 @@ invalid:
     return 0;
 }
 
+static int load_outcomes(const char *views, const char *results, Dataset *data, Label **labels) {
+    FILE *input = fopen(views, "rb"), *outcomes = fopen(results, "rb");
+    RawBattleState *state = calloc(1, sizeof(*state));
+    int counts[SPLITS] = {0};
+    int valid = 0;
+    if (!input || !outcomes || !state || fscanf(outcomes, "%d", &data->count) != 1 ||
+        data->count < 3 || data->count > 100000) goto done;
+    data->rows = calloc(data->count, sizeof(Example));
+    *labels = calloc(data->count, sizeof(Label));
+    if (!data->rows || !*labels) goto done;
+    for (int index = 0; index < data->count; index++) {
+        Label *label = &(*labels)[index];
+        int position;
+        if (fscanf(outcomes, "%d%d%lf", &position, &label->split, &label->outcome) != 3 ||
+            position != index || label->split < TRAIN || label->split > HOLDOUT ||
+            !(label->outcome == 0 || label->outcome == 0.5 || label->outcome == 1) ||
+            !read_view(input, &data->rows[index].decision, state)) goto done;
+        counts[label->split]++;
+    }
+    char extra;
+    valid = counts[TRAIN] && counts[VALIDATION] && counts[HOLDOUT] && fgetc(input) == EOF &&
+        fscanf(outcomes, " %c", &extra) == EOF && !ferror(input) && !ferror(outcomes);
+done:
+    if (input) fclose(input);
+    if (outcomes) fclose(outcomes);
+    free(state);
+    return valid;
+}
+
 static double softplus(double score) {
     return fmax(score, 0) + log1p(exp(-fabs(score)));
 }
@@ -65,13 +95,26 @@ static int example(Trial *model, Step *step, Decision *played, Decision *alterna
                    const Label *label, Objective objective, Metrics *metrics, int train) {
     const float empty[MEMORY] = {0};
     if (!trial_forward(model, played, empty, step)) return 0;
+    const double value = (1 + step->policy.value) * 0.5;
+    if (!isfinite(value)) return 0;
+    if (objective == OUTCOME_FIT) {
+        const double error = value - label->outcome;
+        if (train) {
+            float gradient[MEMORY] = {0};
+            trial_backward(model, step, played, gradient, 0, 0, error);
+        } else {
+            metrics->count++;
+            metrics->brier += error * error;
+            metrics->error[(int)fmin(BINS - 1, value * BINS)] += error;
+        }
+        return 1;
+    }
     *alternative = *played;
     alternative->pair = label->pair;
     memcpy(alternative->target, label->target, sizeof(alternative->target));
     const double incumbent = likelihood(&step->policy, played);
     const double challenger = likelihood(&step->policy, alternative);
-    const double value = (1 + step->policy.value) * 0.5;
-    if (!isfinite(incumbent) || !isfinite(challenger) || !isfinite(value)) return 0;
+    if (!isfinite(incumbent) || !isfinite(challenger)) return 0;
     const double difference = challenger - incumbent;
     const double probability = exp(-softplus(-difference));
     const double target = label->probability;
@@ -111,6 +154,12 @@ static int example(Trial *model, Step *step, Decision *played, Decision *alterna
 static double report(const Metrics *metrics, Objective objective, int epoch, const char *split) {
     double count = metrics->count, calibration = 0;
     for (int bin = 0; bin < BINS; bin++) calibration += fabs(metrics->error[bin]);
+    if (objective == OUTCOME_FIT) {
+        printf("{\"epoch\":%d,\"split\":\"%s\",\"count\":%d,\"brier\":%.10g,\"calibration_error\":%.10g}\n",
+            epoch, split, metrics->count, metrics->brier / count, calibration / count);
+        fflush(stdout);
+        return metrics->brier / count;
+    }
     printf("{\"epoch\":%d,\"split\":\"%s\",\"count\":%d,\"nll\":%.10g,\"preference_loss\":%.10g,"
            "\"preferred_probability\":%.10g,\"ranked\":%d,\"correct\":%d,\"verified\":%d,\"regret\":%.10g,"
            "\"brier\":%.10g,\"calibration_error\":%.10g,\"continuation_mse\":%.10g}\n",
@@ -198,6 +247,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[7], "policy")) objective = POLICY_FIT;
     else if (!strcmp(argv[7], "preference")) objective = PREFERENCE_FIT;
     else if (!strcmp(argv[7], "value")) objective = VALUE_FIT;
+    else if (!strcmp(argv[7], "outcome")) objective = OUTCOME_FIT;
     else return 1;
     char *end;
     unsigned seed = strtoul(argv[8], &end, 10);
@@ -222,11 +272,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "invalid entity parent\n");
         goto done;
     }
-    if (!load_examples(NULL, step, &data, argv[3])) goto done;
-    labels = calloc(data.count, sizeof(*labels));
-    if (!labels || !load_labels(argv[4], &data, labels, step)) {
-        fprintf(stderr, "invalid expert labels or splits\n");
-        goto done;
+    if (objective == OUTCOME_FIT) {
+        if (!load_outcomes(argv[3], argv[4], &data, &labels)) {
+            fprintf(stderr, "invalid outcome data or splits\n");
+            goto done;
+        }
+    } else {
+        if (!load_examples(NULL, step, &data, argv[3])) goto done;
+        labels = calloc(data.count, sizeof(*labels));
+        if (!labels || !load_labels(argv[4], &data, labels, step)) {
+            fprintf(stderr, "invalid expert labels or splits\n");
+            goto done;
+        }
     }
     success = run(&model, &data, labels, step, alternative, objective, (int)epochs, seed, argv[5], argv[6]);
     if (!success) fprintf(stderr, "expert fit failed\n");
