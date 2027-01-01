@@ -188,10 +188,22 @@ int trial_forward(const Trial *m, const Decision *d, const float *previous, Step
     return decode_actions(&w->decoder,s->hidden,d,&s->policy,m->variant ? &s->candidates : NULL);
 }
 
-void trial_backward(Trial *m, const Step *s, const Decision *d, float *dh, double dl, double de, double dv) {
+void trial_readout_backward(Trial *model, const Step *step, const Decision *decision,
+                            float *hidden_gradient, double log_probability, double entropy, double value) {
+    actions_backward(&model->w->decoder, &model->grad->decoder, step->hidden, hidden_gradient,
+                     decision, &step->policy, log_probability, entropy, value,
+                     model->variant ? &step->candidates : NULL,
+                     model->variant ? candidate_weights(model, model->grad) : NULL);
+}
+
+void trial_backward(Trial *model, const Step *step, const Decision *decision,
+                    float *hidden_gradient, double log_probability, double entropy, double value) {
+    trial_readout_backward(model, step, decision, hidden_gradient, log_probability, entropy, value);
+    trial_encoder_backward(model, step, hidden_gradient);
+}
+
+void trial_encoder_backward(Trial *m, const Step *s, float *dh) {
     Weights *w = m->w, *g = m->grad;
-    actions_backward(&w->decoder,&g->decoder,s->hidden,dh,d,&s->policy,dl,de,dv,
-                     m->variant ? &s->candidates : NULL,m->variant ? candidate_weights(m,g) : NULL);
     float dg[GATES], dr[MEMORY] = {0}, dx[OBSERVATION_FLAT_SIZE] = {0};
     for (int j = 0; j < MEMORY; j++) {
         float z = s->gates[j], n = s->gates[2 * MEMORY + j];
