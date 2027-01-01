@@ -47,7 +47,7 @@ function tacticalScorer() {
     };
 }
 
-async function rankPairs(view, commands, scorer) {
+async function rankPairs(view, commands, scorer, includeActions = false) {
     const { request } = view;
     const board = new StrategyBoard();
     for (const line of view.log) if (line) board.event(line);
@@ -121,7 +121,8 @@ async function rankPairs(view, commands, scorer) {
         const [score, knocked, focus] = line.split(' ').map(Number);
         const kind = knocked === 2 ? 'double' : focus ? 'focus' :
             pairs[index].find(action => action.kind !== 'attack')?.kind ?? 'attack';
-        return { command: commands[index], score, knocked, kind, exposed: pairs[index].some(action => action.critical) };
+        return { command: commands[index], score, knocked, kind,
+            ...(includeActions ? { actions: pairs[index] } : {}), exposed: pairs[index].some(action => action.critical) };
     }).sort((left, right) => right.score - left.score);
 }
 

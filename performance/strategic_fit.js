@@ -12,8 +12,11 @@ const path = require('node:path');
 const executable = path.resolve('build-local/throughput/value_fit' + (process.platform === 'win32' ? '.exe' : ''));
 
 function fitGrid(rows, threads = 6) {
+    return fitSamples(examples(rows), { threads });
+}
+
+function fitSamples(samples, { threads = 6, paired = false, trainer = executable } = {}) {
     if (!Number.isInteger(threads) || threads < 1 || threads > 6) throw Error('invalid fit width');
-    const samples = examples(rows);
     if (!samples.length) throw Error('no training samples');
     const baseline = samples[0].snapshot.baseline.length;
     const width = baseline + samples[0].snapshot.extra.length;
@@ -32,7 +35,7 @@ function fitGrid(rows, threads = 6) {
             offset = input.writeDoubleLE(value, offset);
         }
     }
-    const result = spawnSync(executable, [], { input, windowsHide: true, timeout: 120000,
+    const result = spawnSync(trainer, paired ? ["--paired"] : [], { input, windowsHide: true, timeout: 120000,
         env: { ...process.env, OMP_NUM_THREADS: String(threads), OMP_WAIT_POLICY: 'PASSIVE' } });
     if (result.error) throw result.error;
     if (result.status !== 0) throw Error('value fit rejected input ' + result.stderr);
@@ -119,4 +122,4 @@ async function main() {
 }
 
 if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });
-module.exports = { directory, loadModel, eligible, fitGrid };
+module.exports = { directory, loadModel, eligible, fitGrid, fitSamples };

@@ -1,6 +1,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
@@ -40,7 +41,7 @@ static double normalize(Normalization *model, double *rows, int count, int strid
 }
 
 static int optimize(double *coefficients, const double *rows, int count, int stride, int width,
-                    double penalty, double total) {
+                    double penalty, double total, int paired) {
     for (int step = 0; step < 60; step++) {
         double gradient[max_features + 1];
         for (int column = 0; column <= width; column++)
@@ -55,7 +56,7 @@ static int optimize(double *coefficients, const double *rows, int count, int str
             double probability = 1 / (1 + exp(-(sample[2] + residual)));
             double error = sample[0] * (probability - sample[1]) / total;
             for (int column = 0; column < width; column++) gradient[column] += error * inputs[column];
-            gradient[width] += error;
+            if (!paired) gradient[width] += error;
         }
         for (int column = 0; column <= width; column++) coefficients[column] -= 0.15 * gradient[column];
     }
@@ -70,7 +71,9 @@ static void vector(const double *values, int length) {
     putchar(']');
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int paired = argc == 2 && strcmp(argv[1], "--paired") == 0;
+    if (argc != 1 && !paired) return 1;
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
 #endif
@@ -85,16 +88,35 @@ int main(void) {
     int valid = fread(rows, sizeof(double), length, stdin) == length && getchar() == EOF;
     for (size_t index = 0; valid && index < length; index++)
         if (!isfinite(rows[index]) || (index % (width + 3) == 0 && rows[index] < 0)) valid = 0;
-    if (!valid) { free(rows); return 1; }
+    if (!valid || (paired && count % 2)) { free(rows); return 1; }
+    int stride = width + 3;
+    for (int row = 0; row < count; row++) {
+        double target = rows[row * stride + 1];
+        if (target < 0 || target > 1) { free(rows); return 1; }
+    }
     const double penalty[] = {0.05, 0.3, 1};
     Normalization features = {0};
     double total = normalize(&features, rows, count, width + 3, width);
     if (!total) { free(rows); return 1; }
+    if (paired) {
+        for (int row = 0; row < count; row += 2) {
+            double *first = rows + row * stride;
+            double *second = first + stride;
+            if (first[0] != second[0] || fabs(first[1] + second[1] - 1) > 1e-10) {
+                free(rows);
+                return 1;
+            }
+            for (int column = 2; column < stride; column++) {
+                first[column] -= second[column];
+                second[column] = -first[column];
+            }
+        }
+    }
     double coefficients[candidates][max_features + 1] = {0};
     #pragma omp parallel for reduction(&:valid)
     for (int index = 0; index < candidates; index++)
         valid &= optimize(coefficients[index], rows, count, width + 3, index < penalties ? baseline : width,
-                          penalty[index % penalties], total);
+                          penalty[index % penalties], total, paired);
     free(rows);
     if (!valid) return 1;
     for (int index = 0; index < candidates; index++) {
